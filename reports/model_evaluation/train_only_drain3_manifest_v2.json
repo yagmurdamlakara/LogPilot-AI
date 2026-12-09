@@ -6,11 +6,12 @@
     "repository": "yagmurdamlakara/LogPilot-AI",
     "branch": "main",
     "commit": "ece190ac7175bd22921a502d08231e609dc063b7",
-    "working_tree_status": "M experiments/summary/multi_seed_results.csv\n M reports/model_evaluation/TRAIN_ONLY_DRAIN3_EXPERIMENT_REPORT.md\n M scripts/record_train_only_drain3.py\n M src/llm/__init__.py\n?? .vscode/\n?? experiments.zip\n?? experiments/baseline/\n?? experiments/baseline_seed_11/\n?? experiments/baseline_seed_22/\n?? experiments/baseline_seed_33/\n?? experiments/baseline_seed_44/\n?? experiments/baseline_seed_55/\n?? experiments/threshold_tuning/\n?? reports/llm_evaluation/\n?? reports/model_evaluation/split_audit.json\n?? reports/model_evaluation/train_only_drain3_manifest.json\n?? reports/model_evaluation/train_only_drain3_split_audit.json\n?? tests/llm/__init__.py\n?? tests/llm/test_analyzer_manual.py\n?? tests/test_record_train_only_drain3.py"
+    "working_tree_status": " M experiments/summary/multi_seed_results.csv\n M reports/model_evaluation/TRAIN_ONLY_DRAIN3_EXPERIMENT_REPORT.md\n M scripts/record_train_only_drain3.py\n M src/llm/__init__.py",
+    "working_tree_status_scope": "tracked_files_only"
   },
   "environment": {
     "python": "3.13.13 (tags/v3.13.13:01104ce, Apr  7 2026, 19:25:48) [MSC v.1944 64 bit (AMD64)]",
-    "python_executable": "C:\\Users\\ydaml\\Documents\\LogPilot-AI\\.venv\\Scripts\\python.exe",
+    "python_executable": ".venv/Scripts/python.exe",
     "platform": "Windows-11-10.0.26300-SP0",
     "machine": "AMD64",
     "packages": {
@@ -610,6 +611,7 @@
   "limitations": [
     "The split is random and block-level, not chronological.",
     "This audit does not establish host-level independence.",
-    "These hashes identify bytes read when this manifest was recorded; they do not prove the byte identity of files at the historical experiment run time."
+    "These hashes identify bytes read when this manifest was recorded; they do not prove the byte identity of files at the historical experiment run time.",
+    "After recording, python_executable was reduced to its repository-relative path and untracked entries were removed from working_tree_status (the leading status column of its first line, lost by whitespace stripping, was restored); no hash, size, count or other recorded value changed."
   ]
 }

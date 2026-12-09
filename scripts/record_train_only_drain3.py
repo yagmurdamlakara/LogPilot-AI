@@ -45,12 +45,26 @@ def command_output(*args: str, allow_empty: bool = False) -> str:
     try:
         result = subprocess.check_output(
             args, cwd=ROOT, stderr=subprocess.PIPE, text=True
-        ).strip()
+        ).rstrip()
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"Could not capture source-control metadata: {args!r}") from exc
     if not result and not allow_empty:
         raise RuntimeError(f"Source-control command returned empty output: {args!r}")
     return result
+
+
+def portable_python_executable(executable: str | None = None) -> str:
+    """Record the interpreter without machine-local directories.
+
+    Inside the repository the path is stored relative to it (for example
+    ``.venv/Scripts/python.exe``); otherwise only the file name is kept, so the
+    manifest never contains user profile or other absolute local paths.
+    """
+    path = Path(sys.executable if executable is None else executable)
+    try:
+        return path.resolve().relative_to(ROOT.resolve()).as_posix()
+    except (OSError, ValueError):
+        return path.name
 
 
 def file_record(path: Path) -> dict[str, Any]:
@@ -198,13 +212,16 @@ def build_manifest() -> dict[str, Any]:
             "repository": "yagmurdamlakara/LogPilot-AI",
             "branch": command_output("git", "branch", "--show-current"),
             "commit": command_output("git", "rev-parse", "HEAD"),
+            # Tracked changes only: untracked names can describe local,
+            # unpublished data and are not part of the recorded source state.
             "working_tree_status": command_output(
-                "git", "status", "--short", allow_empty=True
+                "git", "status", "--short", "--untracked-files=no", allow_empty=True
             ),
+            "working_tree_status_scope": "tracked_files_only",
         },
         "environment": {
             "python": sys.version,
-            "python_executable": sys.executable,
+            "python_executable": portable_python_executable(),
             "platform": platform.platform(),
             "machine": platform.machine(),
             "packages": package_versions(),

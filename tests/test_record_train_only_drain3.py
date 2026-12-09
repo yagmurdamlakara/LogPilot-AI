@@ -412,6 +412,7 @@ def test_main_writes_only_requested_temporary_output(tmp_path, monkeypatch) -> N
         "branch",
         "commit",
         "working_tree_status",
+        "working_tree_status_scope",
     }
     assert set(manifest["environment"]) == {
         "python",
@@ -479,3 +480,42 @@ def test_main_writes_only_requested_temporary_output(tmp_path, monkeypatch) -> N
         for artifact in result["artifacts"]
     )
     assert not recorder.OUTPUT.exists()
+
+
+def test_python_executable_is_recorded_without_local_directories(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(recorder, "ROOT", tmp_path)
+    inside = tmp_path / ".venv" / "Scripts" / "python.exe"
+    outside = tmp_path.parent / "private-profile" / "Python" / "python.exe"
+
+    assert recorder.portable_python_executable(str(inside)) == ".venv/Scripts/python.exe"
+    assert recorder.portable_python_executable(str(outside)) == "python.exe"
+
+
+def test_manifest_records_only_tracked_status_and_no_absolute_paths(tmp_path, monkeypatch) -> None:
+    make_inputs(tmp_path)
+    point_recorder_at(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_command_output(*args, **kwargs):
+        calls.append(args)
+        return " M tracked.py" if "status" in args else "test-value"
+
+    monkeypatch.setattr(recorder, "command_output", fake_command_output)
+    monkeypatch.setattr(recorder.sys, "executable", str(tmp_path.parent / "elsewhere" / "python.exe"))
+
+    manifest = recorder.build_manifest()
+
+    status_call = next(args for args in calls if "status" in args)
+    assert "--untracked-files=no" in status_call
+    assert manifest["source_control"]["working_tree_status"] == " M tracked.py"
+    assert manifest["source_control"]["working_tree_status_scope"] == "tracked_files_only"
+    assert manifest["environment"]["python_executable"] == "python.exe"
+    assert str(tmp_path) not in json.dumps(manifest)
+
+
+def test_status_output_keeps_leading_status_column(monkeypatch) -> None:
+    monkeypatch.setattr(
+        recorder.subprocess, "check_output", lambda *args, **kwargs: " M a.py\n M b.py\r\n"
+    )
+
+    assert recorder.command_output("git", "status", "--short", allow_empty=True) == " M a.py\n M b.py"
