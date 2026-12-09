@@ -12,8 +12,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from collections.abc import Callable
 
 from src.llm.analyzer import HDFSLogAnalyzer
+from src.privacy import EvidenceRedactor, RedactedBlockEvidence
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -51,6 +53,9 @@ def load_scenarios(path: Path) -> list[dict[str, Any]]:
 def evaluate_scenario(
     analyzer: HDFSLogAnalyzer,
     scenario: dict[str, Any],
+    *,
+    evidence: RedactedBlockEvidence | None = None,
+    redactor: EvidenceRedactor | None = None,
 ) -> dict[str, Any]:
     """Run one scenario and record behavior without silently hiding failures."""
     started = time.perf_counter()
@@ -60,19 +65,31 @@ def evaluate_scenario(
         "purpose": scenario.get("purpose", ""),
         "status": "error",
     }
+    # Prepare safe evidence outside the per-scenario exception handler. If
+    # redaction fails, the batch must stop before any result is persisted.
+    redactor = redactor or EvidenceRedactor()
+    if evidence is None:
+        evidence = redactor.redact_batch(
+            {scenario["block_id"]: scenario["log_lines"]},
+            source_order=(scenario["block_id"],),
+        )[0]
+    safe_description = redactor.redact_additional_texts((
+        str(result["description"]), str(result["purpose"]),
+    ))
+    result["description"], result["purpose"] = safe_description
     try:
-        explanation = analyzer.explain_block(
-            block_id=scenario["block_id"],
+        explanation = analyzer.explain_redacted_block(
+            evidence=evidence,
             prediction=scenario["prediction"],
             anomaly_score=scenario["anomaly_score"],
-            log_lines=scenario["log_lines"],
         )
+        explanation, redaction_count = redactor.redact_additional_value(explanation)
         confidence = explanation["confidence"].strip().lower()
         expected_confidence = scenario["expected_confidence"]
         classifier_unchanged = (
             explanation["classifier_prediction"] == scenario["prediction"]
             and explanation["classifier_anomaly_score"] == float(scenario["anomaly_score"])
-            and explanation["block_id"] == scenario["block_id"]
+            and explanation["block_id"] == evidence.public_block_id
         )
         confidence_in_range = confidence in expected_confidence
         classifier_label = explanation.get(
@@ -94,9 +111,24 @@ def evaluate_scenario(
             "classifier_prediction": explanation["classifier_prediction"],
             "classifier_label": classifier_label,
             "classifier_anomaly_score": explanation["classifier_anomaly_score"],
+            "privacy_redaction_applied": redaction_count > 0,
         })
     except Exception as exc:  # Preserve a failed scenario and continue the batch.
-        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["error"] = "Scenario failed; details omitted."
+        result["error_type"] = type(exc).__name__
+        diagnostic = getattr(exc, "diagnostic_record", None)
+        if isinstance(diagnostic, dict):
+            # Keep request identity and parse location in the ordinary report;
+            # raw model content belongs only in the caller's opt-in sink.
+            allowed = {
+                "attempt_id", "model", "status", "error_kind", "error_type",
+                "http_status", "request_duration_seconds",
+                "json_error_type", "json_error_line", "json_error_column",
+                "json_error_position",
+            }
+            result["diagnostic_summary"] = {
+                key: value for key, value in diagnostic.items() if key in allowed
+            }
     result["latency_seconds"] = round(time.perf_counter() - started, 3)
     return result
 
@@ -105,10 +137,29 @@ def run_evaluation(
     scenarios: list[dict[str, Any]],
     *,
     analyzer: HDFSLogAnalyzer | None = None,
+    diagnostics_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Evaluate all scenarios sequentially using one analyzer/client."""
-    analyzer = analyzer or HDFSLogAnalyzer()
-    results = [evaluate_scenario(analyzer, item) for item in scenarios]
+    if analyzer is not None and diagnostics_sink is not None:
+        raise ValueError("Pass diagnostics_sink through the analyzer or use the default analyzer.")
+    analyzer = analyzer or HDFSLogAnalyzer(diagnostics_sink=diagnostics_sink)
+    source_order = [item["block_id"] for item in scenarios]
+    evidence_by_id = {
+        item["block_id"]: item["log_lines"]
+        for item in scenarios
+    }
+    redactor = EvidenceRedactor()
+    try:
+        redacted_evidence = redactor.redact_batch(
+            evidence_by_id,
+            source_order=source_order,
+        )
+    finally:
+        evidence_by_id.clear()
+    results = [
+        evaluate_scenario(analyzer, item, evidence=evidence, redactor=redactor)
+        for item, evidence in zip(scenarios, redacted_evidence, strict=True)
+    ]
     completed = [item for item in results if item["status"] == "completed"]
     return {
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -138,7 +189,7 @@ def main() -> int:
     try:
         scenarios = load_scenarios(args.scenarios)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        print(f"Scenario loading failed: {exc}", file=sys.stderr)
+        print(f"Scenario loading failed: {type(exc).__name__}; details omitted.", file=sys.stderr)
         return 2
 
     report = run_evaluation(scenarios)
