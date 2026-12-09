@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sys
+import hashlib
+import io
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,8 +18,25 @@ import streamlit as st
 from src.inference.predictor import LogPilotPredictor
 from src.llm.analyzer import HDFSLogAnalyzer
 from src.llm.client import OllamaError
+from src.privacy import EvidenceRedactor, RedactedBlockEvidence
 
 DEFAULT_ARTIFACTS = ROOT / "model_artifacts" / "seed_11"
+UPLOAD_FINGERPRINT_CHUNK_SIZE = 8 * 1024 * 1024
+
+_ANALYSIS_STATE_KEYS = (
+    "logpilot_predictions",
+    "logpilot_stats",
+    "logpilot_analysis_sha256",
+    "logpilot_evidence_cache",
+    "logpilot_explanation",
+    "logpilot_evidence_selection",
+    "logpilot_explanation_selection",
+    # Remove legacy raw-ID widget/cache fields when clearing an older session.
+    "logpilot_filename",
+    "logpilot_evidence",
+    "logpilot_selected_block",
+    "logpilot_explanation_block",
+)
 
 
 @st.cache_resource(show_spinner="LogPilot modeli yükleniyor...")
@@ -35,6 +54,210 @@ def decoded_lines(log_path: Path):
     with log_path.open("rb") as source:
         for raw_line in source:
             yield raw_line.decode("utf-8", errors="replace")
+
+
+def _clear_analysis_state() -> None:
+    for key in _ANALYSIS_STATE_KEYS:
+        st.session_state.pop(key, None)
+
+
+def _clear_upload_fingerprint() -> None:
+    st.session_state.pop("logpilot_upload_fingerprint", None)
+
+
+def _clear_failed_analysis_state() -> None:
+    _clear_analysis_state()
+    _clear_upload_fingerprint()
+
+
+def uploaded_file_sha256(
+    uploaded_file,
+    *,
+    chunk_size: int = UPLOAD_FINGERPRINT_CHUNK_SIZE,
+) -> str:
+    """Fingerprint upload bytes; reuse only when the immutable byte buffer is identical.
+
+    Streamlit reconstructs its ``UploadedFile`` wrapper on each rerun. On CPython,
+    ``BytesIO.getvalue()`` exposes the same immutable bytes object until the buffer
+    changes (Streamlit documents this as its copy-on-write behavior). Keeping that
+    object reference avoids both ``id()`` reuse and an additional content copy.
+    Other file-like implementations are always hashed instead of relying on that
+    implementation detail.
+    """
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    file_id = getattr(uploaded_file, "file_id", None)
+    size = getattr(uploaded_file, "size", None)
+    content_ref = None
+    if sys.implementation.name == "cpython" and isinstance(uploaded_file, io.BytesIO):
+        value = uploaded_file.getvalue()
+        if isinstance(value, bytes):
+            content_ref = value
+    cached = st.session_state.get("logpilot_upload_fingerprint")
+    if (
+        isinstance(cached, dict)
+        and cached.get("file_id") == file_id
+        and cached.get("size") == size
+        and content_ref is not None
+        and cached.get("content_ref") is content_ref
+        and isinstance(cached.get("sha256"), str)
+    ):
+        uploaded_file.seek(0)
+        return cached["sha256"]
+
+    digest = hashlib.sha256()
+    bytes_read = 0
+    try:
+        uploaded_file.seek(0)
+        while True:
+            chunk = uploaded_file.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+            bytes_read += len(chunk)
+    finally:
+        uploaded_file.seek(0)
+    if size is not None and bytes_read != size:
+        raise OSError("Uploaded content size changed during fingerprinting")
+    fingerprint = digest.hexdigest()
+    st.session_state["logpilot_upload_fingerprint"] = {
+        "file_id": file_id,
+        "size": size if size is not None else bytes_read,
+        "sha256": fingerprint,
+        # A strong reference prevents Python object-ID reuse. It is the same
+        # immutable buffer already owned by BytesIO, not a copied upload payload.
+        "content_ref": content_ref,
+    }
+    return fingerprint
+
+
+def _invalidate_for_upload(upload_sha256: str) -> None:
+    analyzed_sha256 = st.session_state.get("logpilot_analysis_sha256")
+    evidence_cache = st.session_state.get("logpilot_evidence_cache")
+    evidence_sha256 = evidence_cache.get("upload_sha256") if isinstance(evidence_cache, dict) else None
+    explanation = st.session_state.get("logpilot_explanation")
+    explanation_sha256 = explanation.get("upload_sha256") if isinstance(explanation, dict) else None
+    legacy_keys = (
+        "logpilot_filename",
+        "logpilot_evidence",
+        "logpilot_selected_block",
+        "logpilot_explanation_block",
+    )
+    if (
+        any(key in st.session_state for key in legacy_keys)
+        or (analyzed_sha256 is None and "logpilot_predictions" in st.session_state)
+        or (analyzed_sha256 is not None and analyzed_sha256 != upload_sha256)
+        or (evidence_sha256 is not None and evidence_sha256 != upload_sha256)
+        or (explanation_sha256 is not None and explanation_sha256 != upload_sha256)
+    ):
+        _clear_analysis_state()
+
+
+def _cached_redacted_evidence(
+    upload_sha256: str, selection_index: int
+) -> RedactedBlockEvidence | None:
+    cache = st.session_state.get("logpilot_evidence_cache")
+    if not isinstance(cache, dict) or cache.get("upload_sha256") != upload_sha256:
+        return None
+    items = cache.get("items")
+    if not isinstance(items, dict):
+        return None
+    evidence = items.get(selection_index)
+    return evidence if isinstance(evidence, RedactedBlockEvidence) else None
+
+
+def _drop_cached_evidence(upload_sha256: str, selection_index: int) -> None:
+    cache = st.session_state.get("logpilot_evidence_cache")
+    if isinstance(cache, dict) and cache.get("upload_sha256") == upload_sha256:
+        items = cache.get("items")
+        if isinstance(items, dict):
+            items.pop(selection_index, None)
+            if not items:
+                st.session_state.pop("logpilot_evidence_cache", None)
+    explanation = st.session_state.get("logpilot_explanation")
+    if (
+        isinstance(explanation, dict)
+        and explanation.get("upload_sha256") == upload_sha256
+        and explanation.get("selection_index") == selection_index
+    ):
+        st.session_state.pop("logpilot_explanation", None)
+
+
+def _load_redacted_evidence(
+    predictor,
+    uploaded_file,
+    block_id: str,
+    *,
+    upload_sha256: str,
+    selection_index: int,
+    redactor: EvidenceRedactor | None = None,
+) -> RedactedBlockEvidence:
+    """Extract transiently; cache safe evidence, never its raw alias scope.
+
+    Supplying a redactor intentionally bypasses the evidence-only cache so a
+    caller can keep that redactor's alias scope for subsequent output redaction.
+    """
+    if isinstance(selection_index, bool) or not isinstance(selection_index, int) or selection_index < 0:
+        raise ValueError("selection_index must be a nonnegative integer")
+    cached = _cached_redacted_evidence(upload_sha256, selection_index)
+    if cached is not None and redactor is None:
+        return cached
+    existing = st.session_state.get("logpilot_evidence_cache")
+    if not isinstance(existing, dict) or existing.get("upload_sha256") != upload_sha256:
+        st.session_state.pop("logpilot_evidence_cache", None)
+        st.session_state.pop("logpilot_explanation", None)
+    with staged_upload(uploaded_file) as log_path:
+        raw = predictor.extract_block_evidence(log_path, {block_id}, max_lines_per_block=100)
+    lines = raw.get(block_id, [])
+    if not lines:
+        raise ValueError("No evidence lines were found")
+    owns_redactor = redactor is None
+    redactor = redactor or EvidenceRedactor()
+    try:
+        evidence = redactor.redact_batch(
+            {block_id: lines}, source_order=(block_id,)
+        )[0]
+        if (
+            not owns_redactor
+            and cached is not None
+            and cached.public_block_id == evidence.public_block_id
+            and cached.lines == evidence.lines
+        ):
+            # Keep the cached object shared with the evidence pane and Analyzer;
+            # the local redactor still owns the freshly reconstructed alias scope.
+            evidence = cached
+        cache = st.session_state.get("logpilot_evidence_cache")
+        if not isinstance(cache, dict) or cache.get("upload_sha256") != upload_sha256:
+            cache = {"upload_sha256": upload_sha256, "items": {}}
+            st.session_state["logpilot_evidence_cache"] = cache
+        cache["items"][selection_index] = evidence
+        return evidence
+    finally:
+        if owns_redactor:
+            redactor.clear()
+
+
+def _show_safe_ollama_error(_error: OllamaError) -> None:
+    """Show a useful generic message without rendering server response details."""
+    st.error("Yerel LLM servisi isteği tamamlayamadı. Servis durumunu kontrol edip tekrar deneyin.")
+
+
+def _show_safe_model_load_error(error: Exception) -> None:
+    st.error(f"Model paketi yüklenemedi ({type(error).__name__}); paket ve izinleri kontrol edin.")
+
+
+def _show_safe_prediction_error(_error: Exception) -> None:
+    st.error("Log analizi tamamlanamadı. Dosya biçimini ve model paketini kontrol edip tekrar deneyin.")
+
+
+def _redact_model_explanation(
+    redactor: EvidenceRedactor, explanation: dict
+) -> dict:
+    """Redact all model-authored text before it enters UI/session state."""
+    safe_explanation, _changed = redactor.redact_additional_value(explanation)
+    if not isinstance(safe_explanation, dict):
+        raise TypeError("Explanation must be a mapping")
+    return safe_explanation
 
 
 @contextmanager
@@ -158,7 +381,7 @@ def main() -> None:
     try:
         predictor = load_predictor(str(Path(artifact_dir).expanduser().resolve()))
     except Exception as exc:
-        st.error(f"Model paketi yüklenemedi: {exc}")
+        _show_safe_model_load_error(exc)
         st.info("Gerekirse python -m scripts.export_inference_bundle komutuyla "
                 "model_artifacts/seed_11 paketi oluşturulmalıdır.")
         st.stop()
@@ -170,8 +393,20 @@ def main() -> None:
         help="UTF-8 metin dosyaları desteklenir. Sunucu yükleme sınırı 2 GB olarak yapılandırılmıştır. Büyük dosyalar diske parça parça aktarılır; yükleme sırasında Streamlit dosyayı bellekte tutabilir.",
     )
     if uploaded_file is None:
+        _clear_analysis_state()
+        _clear_upload_fingerprint()
         st.info("Başlamak için bir .log veya .txt dosyası yükleyin.")
         return
+
+    try:
+        with st.spinner("Yükleme içeriği doğrulanıyor..."):
+            upload_sha256 = uploaded_file_sha256(uploaded_file)
+    except Exception:
+        _clear_analysis_state()
+        _clear_upload_fingerprint()
+        st.error("Yüklenen dosyanın kimliği doğrulanamadı; analiz durduruldu.")
+        return
+    _invalidate_for_upload(upload_sha256)
 
     st.caption(f"Seçilen dosya: **{uploaded_file.name}** · "
                f"{uploaded_file.size / (1024 * 1024):.2f} MB")
@@ -183,23 +418,23 @@ def main() -> None:
         clear_analysis = st.button("Sonuçları temizle", use_container_width=True)
 
     if clear_analysis:
-        for key in ("logpilot_predictions", "logpilot_stats", "logpilot_filename",
-                    "logpilot_evidence", "logpilot_explanation"):
-            st.session_state.pop(key, None)
+        _clear_analysis_state()
         st.rerun()
 
     if run_analysis:
+        _clear_analysis_state()
         try:
             with st.spinner("Dosya geçici diske aktarılıyor ve log satırları analiz ediliyor..."):
                 with staged_upload(uploaded_file) as log_path:
                     predictions, stats = predictor.predict_lines(decoded_lines(log_path))
             st.session_state["logpilot_predictions"] = predictions
             st.session_state["logpilot_stats"] = stats
-            st.session_state["logpilot_filename"] = uploaded_file.name
-            st.session_state.pop("logpilot_evidence", None)
-            st.session_state.pop("logpilot_explanation", None)
+            st.session_state["logpilot_analysis_sha256"] = upload_sha256
         except Exception as exc:
-            st.exception(exc)
+            # Drop the strong content-buffer reference on failed analyses. The
+            # next rerun can safely recompute the fingerprint if needed.
+            _clear_failed_analysis_state()
+            _show_safe_prediction_error(exc)
             st.stop()
 
     predictions = st.session_state.get("logpilot_predictions")
@@ -207,11 +442,11 @@ def main() -> None:
         st.info("Analiz başlatıldığında özet, skor dağılımı ve block inceleme alanları burada görünecek.")
         return
 
-    analyzed_filename = st.session_state.get("logpilot_filename", "")
-    if analyzed_filename != uploaded_file.name:
-        st.warning("Yeni bir dosya seçtiniz. Güncel sonuçları görmek için analizi yeniden çalıştırın.")
+    if st.session_state.get("logpilot_analysis_sha256") != upload_sha256:
+        st.warning("Yeni dosya için güncel sonuçları görmek üzere analizi yeniden çalıştırın.")
         return
 
+    analyzed_filename = uploaded_file.name
     stats = st.session_state["logpilot_stats"]
     st.divider()
     st.subheader("📊 Analiz özeti")
@@ -308,32 +543,34 @@ def main() -> None:
             st.info("İncelenecek anomali bulunmuyor.")
         else:
             evidence_options = anomalies["block_id"].astype(str).tolist()
-            selected_block = st.selectbox(
+            evidence_selection = st.selectbox(
                 "Log kanıtını görüntülemek için block seçin",
-                options=evidence_options,
-                key="logpilot_selected_block",
+                options=list(range(len(evidence_options))),
+                format_func=lambda index: evidence_options[index],
+                key="logpilot_evidence_selection",
             )
-            if st.button("Seçili block'un log kanıtını getir", type="primary"):
+            selected_block = evidence_options[evidence_selection]
+            if st.button("Seçili block'un redakte edilmiş kanıtını getir", type="primary"):
                 try:
-                    with staged_upload(uploaded_file) as log_path:
-                        evidence = predictor.extract_block_evidence(
-                            log_path, {selected_block}, max_lines_per_block=100
-                        )
-                    st.session_state["logpilot_evidence"] = {
-                        "block_id": selected_block,
-                        "lines": evidence.get(selected_block, []),
-                    }
-                except Exception as exc:
-                    st.error(f"Ham log kanıtı çıkarılamadı: {exc}")
+                    _load_redacted_evidence(
+                        predictor,
+                        uploaded_file,
+                        selected_block,
+                        upload_sha256=upload_sha256,
+                        selection_index=evidence_selection,
+                    )
+                except Exception:
+                    _drop_cached_evidence(upload_sha256, evidence_selection)
+                    st.error("Kanıt güvenli biçimde hazırlanamadı; ham log gösterilmedi.")
 
-            evidence_state = st.session_state.get("logpilot_evidence")
-            if evidence_state and evidence_state.get("block_id") == selected_block:
-                st.markdown(f"**{selected_block} · Ham log kayıtları**")
-                if evidence_state["lines"]:
-                    st.caption(f"{len(evidence_state['lines'])} satır gösteriliyor (blok başına en fazla 100).")
-                    st.code("\n".join(evidence_state["lines"]), language="text")
+            safe_evidence = _cached_redacted_evidence(upload_sha256, evidence_selection)
+            if safe_evidence is not None:
+                st.markdown(f"**{safe_evidence.public_block_id} · Redakte edilmiş log kanıtı**")
+                if safe_evidence.lines:
+                    st.caption(f"{len(safe_evidence.lines)} redakte edilmiş satır gösteriliyor (blok başına en fazla 100).")
+                    st.code("\n".join(safe_evidence.lines), language="text")
                 else:
-                    st.warning("Seçilen block için ham log satırı bulunamadı.")
+                    st.warning("Seçilen block için kanıt satırı bulunamadı.")
             else:
                 st.caption("Kanıtı görüntülemek için bir block seçip butona basın.")
 
@@ -346,51 +583,62 @@ def main() -> None:
         if anomalies.empty:
             st.info("Açıklama üretmek için önce en az bir anormal blok tespit edilmelidir.")
         else:
-            explanation_block = st.selectbox(
+            explanation_selection = st.selectbox(
                 "Açıklanacak anormal blok",
-                options=anomalies["block_id"].astype(str).tolist(),
-                key="logpilot_explanation_block",
+                options=list(range(len(anomalies))),
+                format_func=lambda index: str(anomalies.iloc[index]["block_id"]),
+                key="logpilot_explanation_selection",
             )
-            selected_prediction = anomalies.loc[
-                anomalies["block_id"].astype(str) == explanation_block
-            ].iloc[0]
+            explanation_block = str(anomalies.iloc[explanation_selection]["block_id"])
+            selected_prediction = anomalies.iloc[explanation_selection]
             info_col, score_col = st.columns(2)
             info_col.metric("Sınıflandırıcı kararı", "Anomaly")
             score_col.metric("Anomali skoru", f"{float(selected_prediction['anomaly_score']):.4f}")
             if st.button("Seçili blok için açıklama üret", type="primary", key="logpilot_explain_button"):
+                st.session_state.pop("logpilot_explanation", None)
                 try:
-                    with st.spinner("Seçilen bloğun kanıtları çıkarılıyor ve yerel LLM açıklama üretiyor..."):
-                        with staged_upload(uploaded_file) as log_path:
-                            evidence = predictor.extract_block_evidence(
-                                log_path, {explanation_block}, max_lines_per_block=100
+                    with st.spinner("Redakte edilmiş kanıt hazırlanıyor ve yerel LLM açıklama üretiyor..."):
+                        # The evidence-only session cache deliberately contains no
+                        # raw alias map. Re-extract this block for one short-lived
+                        # shared redactor scope covering evidence and model output.
+                        redactor = EvidenceRedactor()
+                        try:
+                            safe_evidence = _load_redacted_evidence(
+                                predictor,
+                                uploaded_file,
+                                explanation_block,
+                                upload_sha256=upload_sha256,
+                                selection_index=explanation_selection,
+                                redactor=redactor,
                             )
-                        block_lines = evidence.get(explanation_block, [])
-                        if not block_lines:
-                            st.warning("Seçilen blok için ham log kanıtı bulunamadı; LLM çağrısı yapılmadı.")
-                            st.session_state.pop("logpilot_explanation", None)
-                        else:
-                            analyzer = load_analyzer()
-                            explanation = analyzer.explain_block(
-                                block_id=explanation_block,
+                            explanation = load_analyzer().explain_redacted_block(
+                                evidence=safe_evidence,
                                 prediction=int(selected_prediction["prediction"]),
                                 anomaly_score=float(selected_prediction["anomaly_score"]),
-                                log_lines=block_lines,
+                            )
+                            explanation = _redact_model_explanation(
+                                redactor, explanation
                             )
                             st.session_state["logpilot_explanation"] = {
-                                "filename": uploaded_file.name,
-                                "block_id": explanation_block,
+                                "upload_sha256": upload_sha256,
+                                "selection_index": explanation_selection,
+                                "public_block_id": safe_evidence.public_block_id,
                                 "result": explanation,
                             }
+                        finally:
+                            redactor.clear()
                 except OllamaError as exc:
-                    st.error(f"Yerel LLM bağlantı/yanıt hatası: {exc}")
-                except Exception as exc:
-                    st.error(f"LLM açıklaması oluşturulamadı: {exc}")
+                    st.session_state.pop("logpilot_explanation", None)
+                    _show_safe_ollama_error(exc)
+                except Exception:
+                    st.session_state.pop("logpilot_explanation", None)
+                    st.error("Redakte edilmiş kanıtla açıklama üretilemedi; ham kanıt gönderilmedi.")
 
             explanation_state = st.session_state.get("logpilot_explanation")
             if (
                 explanation_state
-                and explanation_state.get("filename") == uploaded_file.name
-                and explanation_state.get("block_id") == explanation_block
+                and explanation_state.get("upload_sha256") == upload_sha256
+                and explanation_state.get("selection_index") == explanation_selection
             ):
                 result = explanation_state["result"]
                 st.divider()
