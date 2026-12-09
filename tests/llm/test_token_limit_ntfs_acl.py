@@ -1,0 +1,235 @@
+"""Real Windows NTFS ACL tests for the token-limit preparer and runner.
+
+Nothing here replaces the ACL probe. Restricted trees are built with the
+preparer's own PowerShell helpers (dot-sourced from its AST), and the runner's
+real ``_verify_windows_prepared_acl`` probe must accept or reject them. All
+content is synthetic; no Ollama call is made.
+"""
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from scripts import run_token_limit_experiment as experiment
+from tests.llm.test_token_limit_experiment import (
+    FakeAnalyzer,
+    _baseline,
+    _row,
+    _write_test_preparation_package,
+)
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Real NTFS ACL behavior is Windows-only.")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PREPARER = REPO_ROOT / "scripts" / "prepare_token_limit_inputs.ps1"
+PREPARER_HELPERS = (
+    "Get-TrustedAclSids", "New-RestrictedDirectorySecurity", "New-RestrictedDirectory",
+    "Assert-ExpectedAcl", "Assert-NoReparsePointInPath", "Publish-PreparedInputs",
+)
+PREPARATION_ID = "a" * 32
+
+
+def _ps_literal(value) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _run_powershell(body: str) -> None:
+    """Run ``body`` in Windows PowerShell 5.1 with the real preparer helpers loaded."""
+    names = ",".join(_ps_literal(name) for name in PREPARER_HELPERS)
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({_ps_literal(PREPARER)}, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -ne 0) {{ throw 'PREPARER_PARSE_FAILED' }}
+foreach ($name in @({names})) {{
+    $definition = $ast.FindAll({{
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }}, $true) | Select-Object -First 1
+    if ($null -eq $definition) {{ throw 'PREPARER_HELPER_MISSING' }}
+    . ([scriptblock]::Create($definition.Extent.Text))
+}}
+function Set-DaclOnly {{
+    param([string]$Path, [scriptblock]$Change)
+    $item = Get-Item -LiteralPath $Path -Force
+    $acl = $item.GetAccessControl('Access')
+    & $Change $acl
+    $item.SetAccessControl($acl)
+}}
+function New-SyntheticRule {{
+    param([string]$Sid, [string]$Inheritance = 'None')
+    New-Object System.Security.AccessControl.FileSystemAccessRule(
+        (New-Object System.Security.Principal.SecurityIdentifier($Sid)),
+        [Security.AccessControl.FileSystemRights]::ReadAndExecute,
+        [Security.AccessControl.InheritanceFlags]$Inheritance,
+        [Security.AccessControl.PropagationFlags]::None,
+        [Security.AccessControl.AccessControlType]::Allow
+    )
+}}
+{body}
+"""
+    completed = subprocess.run(
+        [
+            experiment.windows_powershell_executable(), "-NoLogo", "-NoProfile", "-NonInteractive",
+            "-EncodedCommand", base64.b64encode(script.encode("utf-16le")).decode("ascii"),
+        ],
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", errors="replace")
+
+
+def _write_synthetic_sources(directory: Path) -> Path:
+    """Write the synthetic prepared input set into a staging directory."""
+    names = {path.name for path in experiment._restricted_source_paths(directory.parent).values()}
+    for name in names:
+        (directory / name).write_text("synthetic source", encoding="utf-8")
+    (directory / "HDFS.log").write_text("synthetic log evidence", encoding="utf-8")
+    block_file = directory / "block_ids.txt"
+    block_file.write_text("blk_test\n", encoding="utf-8")
+    return block_file
+
+
+def _build_package(tmp_path: Path, *, legacy_unprotected_staging: bool = False) -> Path:
+    evaluation = tmp_path / "evaluation"
+    evaluation.mkdir()
+    restricted = evaluation / "Restricted"
+    stage = restricted / ".token-limit-prep-staging-33333333333333333333333333333333"
+    create_stage = (
+        f"[void][IO.Directory]::CreateDirectory({_ps_literal(stage)})"
+        if legacy_unprotected_staging
+        else f"New-RestrictedDirectory -Path {_ps_literal(stage)}"
+    )
+    _run_powershell(f"""
+New-RestrictedDirectory -Path {_ps_literal(restricted)}
+New-RestrictedDirectory -Path {_ps_literal(restricted / 'Provenance')}
+{create_stage}
+""")
+    _write_synthetic_sources(stage)
+    _run_powershell(
+        f"Publish-PreparedInputs -StageDirectory {_ps_literal(stage)} "
+        f"-InputsDirectory {_ps_literal(restricted / 'Inputs')}"
+    )
+    _write_test_preparation_package(restricted, restricted / "Inputs" / "block_ids.txt")
+    return restricted
+
+
+@pytest.fixture
+def ntfs_tmp_path(tmp_path):
+    if shutil.disk_usage(tmp_path).total <= 0:
+        pytest.skip("Temporary storage is unavailable.")
+    import ctypes
+
+    name = ctypes.create_unicode_buffer(64)
+    root = os.path.splitdrive(str(tmp_path))[0] + "\\"
+    if not ctypes.windll.kernel32.GetVolumeInformationW(root, None, 0, None, None, None, name, len(name)):
+        pytest.skip("Temporary volume information is unavailable.")
+    if name.value != "NTFS":
+        pytest.skip("Temporary storage is not NTFS.")
+    return tmp_path
+
+
+def _install_synthetic_run(monkeypatch):
+    monkeypatch.setattr(
+        experiment, "load_experiment_inputs",
+        lambda *_args, **_kwargs: ([_row()], _baseline()),
+    )
+    monkeypatch.setattr(experiment, "_verify_evidence_without_details", lambda *_args: None)
+    monkeypatch.setattr(experiment, "_create_analyzer", lambda d, r: FakeAnalyzer(d, r))
+
+
+def test_preparer_built_package_passes_the_real_runner_probe(ntfs_tmp_path):
+    restricted = _build_package(ntfs_tmp_path)
+    experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
+
+
+def test_real_acl_gate_runs_consumes_and_finalizes_once(ntfs_tmp_path, monkeypatch):
+    restricted = _build_package(ntfs_tmp_path)
+    _install_synthetic_run(monkeypatch)
+    block_file = restricted / "Inputs" / "block_ids.txt"
+    output = restricted / "ntfs-run"
+
+    summary = experiment.run_experiment(block_file, output, restricted_root=restricted)
+    assert summary["valid_block_count"] == 1
+    consumption = restricted / "Provenance" / f"{experiment.CONSUMPTION_RECORD_PREFIX}{PREPARATION_ID}.json"
+    assert json.loads(consumption.read_text(encoding="utf-8"))["status"] == "CONSUMED"
+
+    # Finalize re-verifies the real DACLs, including the consumption and run records.
+    finalized = experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    assert finalized["target_block_ids"] == summary["target_block_ids"]
+
+    with pytest.raises(experiment.TokenLimitExperimentError) as error:
+        experiment.run_experiment(block_file, restricted / "ntfs-replay", restricted_root=restricted)
+    assert error.value.category == "preparation_already_consumed"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (
+            "Set-DaclOnly -Path {inputs} -Change {{ param($acl) $acl.AddAccessRule((New-SyntheticRule 'S-1-5-32-545' 'ContainerInherit, ObjectInherit')) }}",
+            "ACE count",
+        ),
+        (
+            "Set-DaclOnly -Path {provenance} -Change {{ param($acl) $acl.SetAccessRuleProtection($false, $true) }}",
+            "DACL inheritance policy",
+        ),
+        (
+            "Set-DaclOnly -Path {raw_log} -Change {{ param($acl) $acl.AddAccessRule((New-SyntheticRule 'S-1-5-32-545')) }}",
+            "ACE count",
+        ),
+        (
+            "Set-DaclOnly -Path {record} -Change {{ param($acl) $acl.SetAccessRuleProtection($true, $true) }}",
+            "DACL inheritance policy",
+        ),
+    ],
+    ids=["inputs-extra-principal", "provenance-unprotected", "input-file-explicit-ace", "ready-record-protected"],
+)
+def test_real_probe_rejects_weakened_package_acls(ntfs_tmp_path, mutation, message):
+    restricted = _build_package(ntfs_tmp_path)
+    paths = {
+        "inputs": restricted / "Inputs",
+        "provenance": restricted / "Provenance",
+        "raw_log": restricted / "Inputs" / "HDFS.log",
+        "record": restricted / "Provenance" / f"{experiment.PREPARATION_RECORD_PREFIX}{PREPARATION_ID}.json",
+    }
+    _run_powershell(mutation.format(**{key: _ps_literal(value) for key, value in paths.items()}))
+    with pytest.raises(ValueError, match=message):
+        experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
+
+
+def test_real_probe_rejects_legacy_unprotected_staging(ntfs_tmp_path):
+    # Reproduces the old preparer, which created staging without a DACL.
+    restricted = _build_package(ntfs_tmp_path, legacy_unprotected_staging=True)
+    with pytest.raises(ValueError, match="DACL inheritance policy"):
+        experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
+
+
+def test_weakened_consumption_record_acl_blocks_finalize(ntfs_tmp_path, monkeypatch):
+    restricted = _build_package(ntfs_tmp_path)
+    _install_synthetic_run(monkeypatch)
+    block_file = restricted / "Inputs" / "block_ids.txt"
+    output = restricted / "ntfs-run"
+    experiment.run_experiment(block_file, output, restricted_root=restricted)
+    consumption = restricted / "Provenance" / f"{experiment.CONSUMPTION_RECORD_PREFIX}{PREPARATION_ID}.json"
+    _run_powershell(
+        f"Set-DaclOnly -Path {_ps_literal(consumption)} -Change "
+        "{ param($acl) $acl.AddAccessRule((New-SyntheticRule 'S-1-5-32-545')) }"
+    )
+    before = (output / "experiment_summary.json").read_bytes()
+    with pytest.raises(ValueError, match="Token-limit input or validation failed"):
+        experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    assert (output / "experiment_summary.json").read_bytes() == before
+
+
+def test_real_gate_runs_with_a_path_that_lacks_windows_powershell(ntfs_tmp_path, monkeypatch):
+    restricted = _build_package(ntfs_tmp_path)
+    monkeypatch.setenv("PATH", str(ntfs_tmp_path))
+    experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
