@@ -1,89 +1,186 @@
-# Token-limit experiment: interrupted-run recovery
+# Token-limit experiment: recovery, re-Prepare and code integrity
 
-This procedure applies to `scripts/run_token_limit_experiment.py`. It covers a run
-or finalize that ended without cleaning up, for example after a crash, a forced
-termination or a power loss.
+This document covers `scripts/run_token_limit_experiment.py` and `scripts/prepare_token_limit_inputs.ps1`:
+
+- a run or finalize that ended without cleaning up (a crash, a forced termination or a power loss);
+- leftovers from runners that predate the operation lock;
+- removing a finished package so that Prepare can run again;
+- why a package only runs with the exact code it was prepared with.
+
+## Locks
+
+| Lock file (in `Restricted`) | Held by | Purpose |
+|---|---|---|
+| `.token-limit-operation.lock` | Every run, finalize, recovery and Inputs retirement | Proves whether any token-limit operation is alive. |
+| `.token-limit-input-preparation.lock` | Prepare, and Inputs retirement | Proves whether a Prepare is alive. |
+
+Both locks work the same way:
+
+- The file is opened with no sharing. Windows closes the handle when its process ends, including after a crash.
+- The handle is not inherited by child processes.
+- A lock that can be acquired proves that no such process is alive. The file staying on disk means nothing; that is intentional.
 
 ## How an interrupted run is detected
 
-- Every run, finalize and recovery holds `Restricted\.token-limit-operation.lock`
-  for its whole duration. The file is opened with no sharing.
-- Windows closes the handle when the process ends, including a hard crash. So if
-  the lock can be taken, no token-limit operation is alive on that root. If it
-  cannot be taken, one is, and recovery changes nothing.
-- An interrupted run leaves the following behind:
-  - `Provenance\token-limit-input-consumption-<prep>.json` with status `CLAIMED`.
-  - `Provenance\token_limit_<attempt>.json` with status `running`.
-  - A `Restricted\.token-limit-snapshot-*` directory, which holds copies of restricted inputs.
-  - A `Restricted\.token-limit-run-staging-<attempt>` directory.
+A lock-aware run that ended early leaves the following behind:
 
-  A crash while the snapshot is being taken can leave only the snapshot directory.
-- A `CLAIMED` package already blocks replay. Data cannot be reused, whether or
-  not recovery has run.
+- `Provenance\token-limit-input-consumption-<prep>.json` with `schema_version: 2` and status `CLAIMED`;
+- `Provenance\token_limit_<attempt>.json` with `schema_version: 2` and status `running`;
+- a `.token-limit-locked-snapshot-*` directory, which holds copies of restricted inputs;
+- a `.token-limit-locked-staging-<attempt>` directory.
+
+A `CLAIMED` package already blocks replay, whether or not recovery has run.
 
 ## Automatic recovery
 
-1. Inspect without changing anything:
+To inspect without changing anything:
 
-   ```powershell
-   .\.venv\Scripts\python.exe scripts\run_token_limit_experiment.py --inspect-interrupted
-   ```
+```powershell
+.\.venv\Scripts\python.exe scripts\run_token_limit_experiment.py --inspect-interrupted
+```
 
-2. Recover:
+To recover:
 
-   ```powershell
-   .\.venv\Scripts\python.exe scripts\run_token_limit_experiment.py --recover-interrupted
-   ```
+```powershell
+.\.venv\Scripts\python.exe scripts\run_token_limit_experiment.py --recover-interrupted
+```
 
 Add `--evaluation-root <path>` if the default root is not used.
 
-Exit codes:
-
-| Code | Meaning |
+| Exit code | Meaning |
 |---|---|
 | 0 | Nothing to do, or recovery completed. |
-| 2 | Recovery stopped with an error. Details are omitted. |
-| 3 | An operation is active. Nothing was changed. Wait for it to finish and do not delete anything. |
-| 4 | Manual review is required. See below. |
+| 2 | Stopped with an error. Details are omitted. |
+| 3 | An operation is active. Nothing was changed. |
+| 4 | Manual review is required. |
 
-What recovery does, in this order. Every step is safe to repeat.
+Recovery acts only while it holds the operation lock. It takes these steps in order, and each step is safe to repeat:
 
-1. `CLAIMED` becomes `FAILED`. Recovery never sets a package back to `READY` and
-   never deletes a consumption record. A new Prepare is always required to run again.
-2. `running` operation records become `failed` with `error_category: interrupted_operation`.
-3. Snapshot and run-staging directories are removed. A directory is removed only
-   if it is a plain directory and nothing inside it is a symlink, junction or
-   other reparse point.
-4. A `Provenance\token-limit-recovery-<id>.json` record lists each item as kind,
-   name and outcome. The record holds no data content.
+1. Schema 2 `CLAIMED` becomes `FAILED`. It never goes back to `READY`.
+2. Schema 2 `running` records become `failed` with `interrupted_operation`.
+3. It removes plain `.token-limit-locked-snapshot-*`, `.token-limit-locked-staging-*` and `.token-limit-retired-inputs-*` directories. Anything that is, or contains, a link or reparse point is never traversed or removed.
+4. It writes `Provenance\token-limit-recovery-<id>.json`.
 
-Recovery never touches:
+## Leftovers of runners without the operation lock
 
-- the preparer's `.token-limit-prep-staging-*` directories and its lock;
-- `Inputs`;
-- published output directories;
-- any other entry.
+Runners from before commit `17faa33` did not hold the operation lock. The runner in `17faa33` held it but wrote schema 1 records. Their leftovers look the same: both wrote schema 1 records and used the old directory prefixes. A leftover cannot be attributed to one of them, so the lock cannot prove that its process has ended.
 
-## Manual review (exit code 4)
+If recovery ran while such a run was alive, it could:
 
-Read the newest `Provenance\token-limit-recovery-*.json` and handle each item by
-its outcome. Before any step, run `--inspect-interrupted`. If it exits with 3, stop.
+- set the claim to `FAILED`, after which the old run could overwrite it with `CONSUMED` from its in-memory copy;
+- delete the staging directory from under the live run;
+- rewrite a `running` record that the old run then overwrites again.
 
-| Kind / outcome | Cause | Action |
-|---|---|---|
-| `snapshot_workspace` or `run_staging`, `manual_review_required` | The entry is a link, junction or reparse point, or contains one. | Do not use recursive delete. Inspect the entry with `Get-Item -Force` and remove only the link itself, for example `[IO.Directory]::Delete(<link>)` for a junction. Never delete through it. Then run `--recover-interrupted` again. |
-| `snapshot_workspace` or `run_staging`, `cleanup_failed` | Removal failed, usually because of a lock or an access error. An `INVALID_STAGING` marker was written into it. | Find the cause (antivirus, open handle, ACL). Then run `--recover-interrupted` again. The directory holds copies of restricted data, so do not move it out of `Restricted`. |
-| `consumption_record`, `manual_review_required` | The record is malformed or unreadable. | Treat the package as spent. Keep the file for audit and do not edit it to `READY`. Run a new Prepare. |
-| `consumption_record`, `update_failed` | `CLAIMED` could not be rewritten. | The package still blocks replay. Fix the storage issue and run recovery again. |
-| `operation_record`, `manual_review_required` or `update_failed` | The record is malformed, or was written by a different Python version or platform. | Keep it for audit. It does not affect single-use safety. |
-| `unverified_output`, `manual_review_required` | The process ended after publishing the output but before `CONSUMED` was written. An `INVALID_OUTPUT` marker was added. | The output can never be finalized. Review it, then archive it inside `Restricted` or delete it. |
+Single use would still hold, because the package never becomes `READY` again. The live run, however, could lose data and leave inconsistent records.
 
-## Invariants
+The new runner recognizes these leftovers and never changes them. It reports them as `manual_review_required`:
 
-- A package that has been claimed once is never runnable again. Only a new Prepare
-  produces a runnable package.
-- Nothing is removed while any token-limit operation holds the lock.
-- Recovery deletes only inside `Restricted`, only entries with the two runner
-  prefixes, and never through a reparse point.
-- A process from a runner version older than the operation lock does not hold the
-  lock. Do not run recovery while an older-version run might still be active.
+| Leftover | Reported as |
+|---|---|
+| `.token-limit-snapshot-*` and `.token-limit-run-staging-*` directories (old prefixes) | `legacy_snapshot_workspace`, `legacy_run_staging` |
+| A schema 1 consumption record with `CLAIMED` | `legacy_consumption_record` |
+| A schema 1 `running` record | `legacy_operation_record` |
+
+Schema 1 records in a final state (`CONSUMED`, `FAILED`, `complete`, `failed`) need no action.
+
+**Manual procedure for legacy items.** No real token-limit run has been made yet, so none of these items is expected.
+
+1. Make sure no old runner process is alive:
+
+   ```powershell
+   Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -match 'run_token_limit_experiment' }
+   ```
+
+   Rebooting also guarantees it.
+2. Remove a legacy directory only after you have checked that nothing inside it is a junction or link (`Get-ChildItem -Recurse -Force -Attributes ReparsePoint`). Keep it inside `Restricted`.
+3. Never edit a legacy claim back to `READY`. Keep legacy records for audit. A new Prepare is always required.
+
+## Re-Prepare: retiring a finished package
+
+Prepare refuses to run while `Restricted\Inputs` exists (`INPUTS_TARGET_ALREADY_EXISTS`):
+
+- It publishes atomically by renaming its staging directory to `Inputs`, and a rename cannot replace an existing directory.
+- Overwriting would mix two packages.
+- Overwriting would destroy the inputs of a package that might still be running or awaiting finalize.
+
+To retire a finished package:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_token_limit_experiment.py --retire-inputs
+```
+
+Retirement runs only while it holds both the operation lock and the preparation lock, so no run, finalize, recovery or Prepare is active.
+
+Before anything is removed, provenance must describe exactly the package in `Inputs`:
+
+- the package's READY record must exist, be a valid READY record for that preparation id, and name the SHA-256 of the manifest in `Inputs`;
+- an existing consumption record must be valid for that preparation id and name the same manifest SHA-256. This applies to schema 1 records too.
+
+A missing, malformed or mismatched record stops retirement with `requires_manual_review` (`preparation_record_mismatch` or `consumption_record_invalid`), and nothing is changed. It then decides by package state:
+
+| Package state | Result |
+|---|---|
+| `CONSUMED` or `FAILED` | `Inputs` is renamed to `.token-limit-retired-inputs-<prep>` and removed. |
+| `CLAIMED` | Refused. Run `--recover-interrupted` first. |
+| Schema 1 `CLAIMED` | Manual review; see the legacy procedure. |
+| Never claimed (`READY`, unused) | Refused, unless `--include-unused` is given. In that case the package is first recorded as `FAILED` with an exclusive create, so it can never run, even if its `Inputs` is restored from a backup. |
+| Invalid record, unidentified `Inputs`, or a link or junction inside `Inputs` | Manual review. Nothing is changed. |
+
+Retirement never removes anything under `Provenance` or any published output. It writes `Provenance\token-limit-input-retirement-<prep>-<id>.json` with `record_type: token_limit_input_retirement`, `schema_version: 2` (written only by lock-aware runners) and the manifest SHA-256. Recovery never reads these records as consumption or run records.
+
+If the removal fails, the renamed directory is marked `INVALID_STAGING`. `--recover-interrupted` removes it later. `Inputs` is already gone at that point, so Prepare can run.
+
+Finalize needs the package's `Inputs`. Retire a package only after any finalize you want to run.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Retired, or there was no `Inputs`. |
+| 3 | An operation or a Prepare is active. |
+| 4 | Refused, or manual review is required. |
+
+## Code integrity
+
+Prepare records `code_sha256` for every file in `CODE_INTEGRITY_FILES` in the runner:
+
+- the preparer;
+- the runner;
+- the retry runner;
+- every project module the runner imports, such as the prompts, client, analyzer, schemas, privacy, evidence extraction and log parser.
+
+The preparer computes these hashes by importing the runner's own `current_code_hashes()`, so there is one list and one digest.
+
+The runner's gate applies these checks before any claim, snapshot use or model call. They apply to finalize too.
+
+- The manifest's file set must equal the list exactly.
+- Every hash must equal the hash of the code that is about to run. Otherwise the gate fails with `Prepared code does not match the token-limit code that would run.`
+- Paths are derived only from the runner's own repository location, never from the manifest or the working directory.
+- A module that is already loaded is identified by the file it was loaded from. A module that is not loaded yet is located with the standard path finder, level by level, without running any package `__init__` or module body. Either must be the expected file in this repository; a shadowing copy elsewhere is rejected.
+- Modules that are not loaded yet are imported only after every hash has matched, and each is checked again after import to have come from the expected file. A changed analyzer, client, prompt or evidence module therefore never runs, not even its module-level code.
+- The digest normalizes CRLF to LF, so checkouts of the same commit with different `core.autocrlf` settings are accepted. Any other byte change is rejected.
+
+**Trust boundary.** The runner itself and the modules it imports at start-up (`scripts/retry_failed_week3_llm_blocks.py`, `src/__init__.py` and `src/privacy.py`) have already run when the check executes. A change to them is still detected and refused before any claim or model call, but their module-level code cannot be held back by a check inside the same process. Holding them back as well would need a separate launcher that hashes before starting Python, which is a larger architectural change.
+
+Consequences:
+
+- After any change to these files, an existing READY package cannot run. Retire it with `--retire-inputs --include-unused` and run Prepare again.
+- Prepare and run must use the same commit. Run both from `main` after the PRs are merged.
+- Uncommitted edits to a listed file count too (for example `src/llm/__init__.py`). Before Prepare, `git status --short` should show none of the listed files as modified; otherwise committing or reverting that edit later makes the package unusable.
+
+Limits:
+
+- Third-party packages in `.venv` are not hashed.
+- Bytecode caches are not checked separately.
+- A file changed between the check and its later import, or changed and restored around the check, would not be noticed.
+
+All three need write access to the repository or the virtual environment, which is outside this control's threat model.
+
+## Manual review reference
+
+| Kind and outcome | Action |
+|---|---|
+| `snapshot_workspace`, `run_staging` or `retired_inputs` with `manual_review_required` | The entry is, or contains, a link or junction. Remove only the link itself, for example `[IO.Directory]::Delete(<junction>)`, never through it. Then run recovery again. |
+| Any directory with `cleanup_failed` | Find the cause: antivirus, an open handle or ACLs. Run recovery again. Do not move the directory out of `Restricted`. |
+| `consumption_record` with `manual_review_required` | Treat the package as spent. Keep the file and never edit it to `READY`. Run a new Prepare. |
+| `consumption_record` or `operation_record` with `update_failed` | Fix the storage issue and run recovery again. |
+| `unverified_output` with `manual_review_required` | The process ended after publishing but before `CONSUMED` was recorded. The output has an `INVALID_OUTPUT` marker and can never be finalized. Review it, then archive or delete it inside `Restricted`. |
+| `legacy_*` | Follow "Leftovers of runners without the operation lock" above. |
