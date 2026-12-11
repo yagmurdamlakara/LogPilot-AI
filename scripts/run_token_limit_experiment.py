@@ -115,6 +115,25 @@ RETIREMENT_RECORD_TYPE = "token_limit_input_retirement"
 # the lock cannot prove that their process has ended.
 LOCKED_RECORD_SCHEMA = 2
 LEGACY_RECORD_SCHEMA = 1
+# Run and finalize provenance records that carry an output artifact manifest.
+# Records of earlier schemas have no artifact hashes and are never trusted as
+# a finalize source.
+RUN_RECORD_SCHEMA = 3
+# Output artifacts. A run publishes its outputs once as immutable source
+# artifacts; finalize never writes into them and publishes derived outputs in
+# its own directory. Both sets are fixed allowlists, bound by SHA-256 to the
+# operation's provenance record.
+ARTIFACT_MANIFEST_SCHEMA = 1
+OUTPUT_ARTIFACT_FILES = (
+    "comparison_512_vs_1024.csv",
+    "experiment_report.md",
+    "experiment_results.csv",
+    "experiment_results.json",
+    "experiment_summary.json",
+)
+RAW_ARTIFACT_DIR = "raw_responses"
+RAW_ARTIFACT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.json")
+FINALIZED_OUTPUT_PREFIX = ".token-limit-finalized-"
 # Project files on the token-limit code path: the preparer, the runner, and
 # every project module the runner imports, directly or lazily. Prepare records
 # their hashes; the gate refuses to run unless the code about to run matches.
@@ -166,6 +185,10 @@ class _StagingCleanupError(OSError):
 
 class _OutputProvenanceMismatch(RuntimeError):
     pass
+
+
+class _SourceArtifactMismatch(ValueError):
+    """Run outputs differ from the artifact manifest bound to their run record."""
 
 
 class _IncompleteExperimentError(RuntimeError):
@@ -1248,7 +1271,7 @@ def _validate_source_run_record(
     if (
         not isinstance(record, dict)
         or set(record) != PROVENANCE_RECORD_ALLOWED_FIELDS
-        or type(record.get("schema_version")) is not int or record["schema_version"] != LOCKED_RECORD_SCHEMA
+        or type(record.get("schema_version")) is not int or record["schema_version"] != RUN_RECORD_SCHEMA
         or record.get("attempt_id") != consumption["attempt_id"]
         or record.get("operation") != "run"
         or record.get("source_attempt_id") is not None
@@ -1259,7 +1282,13 @@ def _validate_source_run_record(
         or record.get("input_sha256") != dict(input_hashes)
     ):
         raise ValueError("Source run provenance does not match the verified preparation.")
-    return dict(record)
+    try:
+        _validate_artifact_manifest(
+            record.get("artifacts"), role="source", directory_name=consumption["output_name"],
+        )
+    except ValueError:
+        raise ValueError("Source run provenance does not bind its output artifacts.") from None
+    return copy.deepcopy(record)
 
 
 @contextmanager
@@ -1535,13 +1564,13 @@ def _verify_evidence_without_details(rows: list[dict[str, Any]], raw_log: Path) 
 PROVENANCE_RECORD_ALLOWED_FIELDS = {
     "schema_version", "attempt_id", "operation", "source_attempt_id", "generated_at_utc",
     "status", "error_category", "input_sha256", "experiment_config", "runtime",
-    "preparation_id", "preparation_manifest_sha256",
+    "preparation_id", "preparation_manifest_sha256", "artifacts",
 }
 PROVENANCE_ERROR_CATEGORIES = frozenset({
     "output_conflict", "restricted_storage_failure", "input_or_validation_failure",
     "experiment_failure", "incomplete_or_invalid_results", "provenance_update_failure",
     "staging_cleanup_failure", "output_provenance_mismatch", "preparation_already_consumed",
-    "operation_in_progress", "interrupted_operation",
+    "operation_in_progress", "interrupted_operation", "source_artifact_mismatch",
 })
 
 
@@ -1557,7 +1586,7 @@ def _build_provenance_record(
     source_attempt_id: str | None = None,
 ) -> dict[str, Any]:
     return {
-        "schema_version": LOCKED_RECORD_SCHEMA,
+        "schema_version": RUN_RECORD_SCHEMA,
         "attempt_id": attempt_id,
         "operation": operation,
         "source_attempt_id": source_attempt_id,
@@ -1580,6 +1609,7 @@ def _build_provenance_record(
             "python_version": sys.version.split()[0],
             "platform": platform.platform(),
         },
+        "artifacts": None,
     }
 
 
@@ -1588,6 +1618,8 @@ def _safe_error_category(exc: Exception) -> str:
         return "operation_in_progress"
     if isinstance(exc, _PreparationConsumedError):
         return "preparation_already_consumed"
+    if isinstance(exc, _SourceArtifactMismatch):
+        return "source_artifact_mismatch"
     if isinstance(exc, _OutputProvenanceMismatch):
         return "output_provenance_mismatch"
     if isinstance(exc, _IncompleteExperimentError):
@@ -1622,7 +1654,7 @@ def _write_provenance_record(
     provenance_dir = allowed_root / "Provenance" if provenance_dir is None else provenance_dir
     if set(record) != PROVENANCE_RECORD_ALLOWED_FIELDS or record.get("status") not in {"running", "complete", "failed"}:
         raise ValueError("Provenance record does not match the restricted allowlist.")
-    if type(record.get("schema_version")) is not int or record["schema_version"] != LOCKED_RECORD_SCHEMA:
+    if type(record.get("schema_version")) is not int or record["schema_version"] != RUN_RECORD_SCHEMA:
         raise ValueError("Provenance schema version is invalid.")
     if not isinstance(record.get("attempt_id"), str) or not HEX32.fullmatch(record["attempt_id"]):
         raise ValueError("Provenance attempt identifier is invalid.")
@@ -1703,6 +1735,13 @@ def _write_provenance_record(
         for key, value in hashes.items()
     ) or (record["status"] in {"running", "complete"} and set(hashes) != permitted_hash_names):
         raise ValueError("Provenance input hashes are malformed.")
+    artifacts = record.get("artifacts")
+    if record["status"] == "complete":
+        # A complete record is the only proof of what an operation published:
+        # it must name every output file and its SHA-256.
+        _validate_artifact_manifest(artifacts, role="source" if operation == "run" else "derived")
+    elif artifacts is not None:
+        raise ValueError("Only complete provenance may describe output artifacts.")
     resolved_dir = _resolve_under_root(provenance_dir, allowed_root, must_exist=True)
     expected_dir = allowed_root.resolve(strict=True) / "Provenance"
     if not resolved_dir.is_dir() or resolved_dir != expected_dir:
@@ -1727,6 +1766,167 @@ def _write_provenance_state(
         )
     except Exception:
         raise _ProvenanceUpdateError("Provenance state could not be updated.") from None
+
+
+ARTIFACT_SET_MISMATCH = "Output artifacts do not match their recorded manifest."
+ARTIFACT_READ_FAILURE = "Restricted JSON artifact is missing, oversized, or malformed."
+
+
+def _artifact_size_limit(relative: str) -> int:
+    if relative.startswith(f"{RAW_ARTIFACT_DIR}/"):
+        return RAW_RECORD_MAX_BYTES
+    if relative == "experiment_summary.json":
+        return SUMMARY_JSON_MAX_BYTES
+    return RESULTS_JSON_MAX_BYTES
+
+
+def _validate_artifact_manifest(
+    manifest: Any,
+    *,
+    role: str,
+    directory_name: str | None = None,
+    max_raw_files: int | None = None,
+) -> dict[str, Any]:
+    """Check the shape of an output artifact manifest; it never reads files.
+
+    Only the fixed output names and, for source artifacts, raw-response
+    records directly inside ``raw_responses/`` are accepted. No other path,
+    separator or traversal can be expressed.
+    """
+    keys = {"schema_version", "role", "directory", "files"}
+    if role == "derived":
+        keys |= {"source_attempt_id", "source_artifacts_sha256"}
+    elif role != "source":
+        raise ValueError("Output artifact manifest is invalid.")
+    if (
+        not isinstance(manifest, dict) or set(manifest) != keys
+        or type(manifest["schema_version"]) is not int or manifest["schema_version"] != ARTIFACT_MANIFEST_SCHEMA
+        or manifest["role"] != role
+        or not isinstance(manifest["directory"], str)
+        or not isinstance(manifest["files"], dict)
+    ):
+        raise ValueError("Output artifact manifest is invalid.")
+    directory = manifest["directory"]
+    if role == "source":
+        valid_directory = OUTPUT_NAME_PATTERN.fullmatch(directory) is not None and not directory.startswith(".token-limit-")
+    else:
+        suffix = directory[len(FINALIZED_OUTPUT_PREFIX):]
+        valid_directory = directory.startswith(FINALIZED_OUTPUT_PREFIX) and HEX32.fullmatch(suffix) is not None
+        if (
+            not isinstance(manifest["source_attempt_id"], str) or not HEX32.fullmatch(manifest["source_attempt_id"])
+            or not isinstance(manifest["source_artifacts_sha256"], str)
+            or not HEX64.fullmatch(manifest["source_artifacts_sha256"])
+        ):
+            raise ValueError("Output artifact manifest is invalid.")
+    if not valid_directory or (directory_name is not None and directory != directory_name):
+        raise ValueError("Output artifact manifest is invalid.")
+    files = manifest["files"]
+    raw_names = [name for name in files if name not in OUTPUT_ARTIFACT_FILES]
+    if (
+        any(name not in files for name in OUTPUT_ARTIFACT_FILES)
+        or any(not isinstance(value, str) or not HEX64.fullmatch(value) for value in files.values())
+        or (role == "derived" and raw_names)
+        or any(
+            not isinstance(name, str) or not name.startswith(f"{RAW_ARTIFACT_DIR}/")
+            or not RAW_ARTIFACT_NAME.fullmatch(name[len(RAW_ARTIFACT_DIR) + 1:])
+            for name in raw_names
+        )
+        or (max_raw_files is not None and len(raw_names) > max_raw_files)
+    ):
+        raise ValueError("Output artifact manifest is invalid.")
+    return manifest
+
+
+def _artifact_manifest_digest(manifest: Mapping[str, Any]) -> str:
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _list_artifact_files(directory: Path, *, allow_raw: bool) -> list[str]:
+    """List an output directory against the fixed allowlist; reject anything else.
+
+    Links, junctions and other reparse points are never followed. An entry
+    outside the allowlist (an added file, a marker, a subdirectory) fails.
+    """
+    def plain(metadata: os.stat_result, *, directory_expected: bool) -> bool:
+        if _is_reparse_or_link(metadata):
+            return False
+        return stat.S_ISDIR(metadata.st_mode) if directory_expected else stat.S_ISREG(metadata.st_mode)
+
+    try:
+        if not plain(directory.lstat(), directory_expected=True):
+            raise ValueError(ARTIFACT_SET_MISMATCH)
+        names: list[str] = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                metadata = entry.stat(follow_symlinks=False)
+                if entry.name in OUTPUT_ARTIFACT_FILES and plain(metadata, directory_expected=False):
+                    names.append(entry.name)
+                elif allow_raw and entry.name == RAW_ARTIFACT_DIR and plain(metadata, directory_expected=True):
+                    with os.scandir(entry.path) as raw_entries:
+                        for raw in raw_entries:
+                            if (
+                                not RAW_ARTIFACT_NAME.fullmatch(raw.name)
+                                or not plain(raw.stat(follow_symlinks=False), directory_expected=False)
+                            ):
+                                raise ValueError(ARTIFACT_SET_MISMATCH)
+                            names.append(f"{RAW_ARTIFACT_DIR}/{raw.name}")
+                else:
+                    raise ValueError(ARTIFACT_SET_MISMATCH)
+    except OSError:
+        raise ValueError(ARTIFACT_SET_MISMATCH) from None
+    if any(name not in names for name in OUTPUT_ARTIFACT_FILES):
+        raise ValueError(ARTIFACT_SET_MISMATCH)
+    return sorted(names)
+
+
+def _read_artifact_bytes(directory: Path, names: list[str]) -> dict[str, bytes]:
+    contents: dict[str, bytes] = {}
+    for name in names:
+        try:
+            contents[name] = _read_bounded_bytes(directory.joinpath(*name.split("/")), _artifact_size_limit(name))
+        except (OSError, ValueError):
+            raise ValueError(ARTIFACT_READ_FAILURE) from None
+    return contents
+
+
+def _build_artifact_manifest(
+    directory: Path,
+    *,
+    role: str,
+    directory_name: str,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Hash every allowed file of a directory this process has just written."""
+    names = _list_artifact_files(directory, allow_raw=role == "source")
+    contents = _read_artifact_bytes(directory, names)
+    manifest = {
+        "schema_version": ARTIFACT_MANIFEST_SCHEMA,
+        "role": role,
+        "directory": directory_name,
+        "files": {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()},
+        **(dict(extra) if extra else {}),
+    }
+    return _validate_artifact_manifest(manifest, role=role, directory_name=directory_name)
+
+
+def _load_verified_artifacts(directory: Path, manifest: Mapping[str, Any]) -> dict[str, bytes]:
+    """Return the exact bytes of every manifest file, or fail without side effects.
+
+    The file set must equal the manifest's set exactly (no missing, added or
+    substituted entry), and every byte returned is the byte that was hashed,
+    so later parsing cannot see content other than the verified content.
+    """
+    expected = sorted(manifest["files"])
+    allow_raw = manifest["role"] == "source"
+    if _list_artifact_files(directory, allow_raw=allow_raw) != expected:
+        raise ValueError(ARTIFACT_SET_MISMATCH)
+    contents = _read_artifact_bytes(directory, expected)
+    if any(hashlib.sha256(data).hexdigest() != manifest["files"][name] for name, data in contents.items()):
+        raise ValueError(ARTIFACT_SET_MISMATCH)
+    if _list_artifact_files(directory, allow_raw=allow_raw) != expected:
+        raise ValueError(ARTIFACT_SET_MISMATCH)
+    return contents
 
 
 def _validate_staged_outputs(output_dir: Path, summary: Mapping[str, Any]) -> bool:
@@ -2122,12 +2322,20 @@ def finalize_existing_outputs(
     *,
     restricted_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Rebuild derived comparisons for a verified, consumed run; make no LLM calls.
+    """Derive the final comparison for a verified, consumed run; make no LLM calls.
 
     The same provenance gate as ``run_experiment`` is mandatory. The output must
     be the one recorded by the package's CONSUMED record, whose run provenance
-    must be complete and bound to the same preparation and input hashes. A
-    finalize provenance record is written for every attempt.
+    must be complete, bound to the same preparation and input hashes, and carry
+    the SHA-256 manifest of the run's output artifacts.
+
+    The run's outputs are immutable source artifacts: they are verified file by
+    file against that manifest before anything is derived, only the verified
+    bytes are used, and they are never written. Derived outputs are published in
+    their own ``.token-limit-finalized-<finalize attempt>`` directory, and the
+    finalize provenance record binds them to their own manifest and to the
+    source manifest. Finalize can run again; every run gets its own record and
+    its own directory, and earlier derived outputs are never reused as input.
     """
     selected_root = _selected_restricted_root(restricted_root)
     _resolve_under_root(selected_root / "Provenance", selected_root, must_exist=True)
@@ -2135,10 +2343,14 @@ def finalize_existing_outputs(
     if output_dir.is_symlink() or not output_dir.is_dir():
         raise FileNotFoundError("Experiment output to finalize is unavailable.")
     block_path = _resolve_under_root(block_id_file, selected_root, must_exist=True)
-    record = _build_provenance_record(
-        uuid.uuid4().hex, {}, status="failed", operation="finalize",
-    )
+    attempt_id = uuid.uuid4().hex
+    record = _build_provenance_record(attempt_id, {}, status="failed", operation="finalize")
     record_path: Path | None = None
+    staging: Path | None = None
+    staging_claimed = False
+    staging_identity: tuple[int, int] | None = None
+    published: Path | None = None
+    published_identity: tuple[int, int] | None = None
     operation_lock = ExitStack()
     try:
         operation_lock.enter_context(_operation_lock(selected_root))
@@ -2154,12 +2366,54 @@ def finalize_existing_outputs(
                 "status": "running",
             })
             record_path = _write_provenance_state(record, restricted_root=selected_root)
-            summary = _finalize_verified(verified, output_dir)
+            staging = _resolve_experiment_output_dir(
+                selected_root / f"{RUN_STAGING_PREFIX}{attempt_id}", selected_root,
+            )
+            staging.mkdir(parents=False, exist_ok=False)
+            staging_claimed = True
+            staging_stat = staging.stat()
+            staging_identity = (int(staging_stat.st_dev), int(staging_stat.st_ino))
+            summary = _finalize_verified(verified, output_dir, staging)
             _reverify_consumed_snapshot(verified)
-            record.update({"status": "complete", "error_category": None})
+            source_manifest = verified.source_run["artifacts"]
+            derived_name = f"{FINALIZED_OUTPUT_PREFIX}{attempt_id}"
+            derived_manifest = _build_artifact_manifest(
+                staging, role="derived", directory_name=derived_name,
+                extra={
+                    "source_attempt_id": consumption["attempt_id"],
+                    "source_artifacts_sha256": _artifact_manifest_digest(source_manifest),
+                },
+            )
+            # The sources must still be exactly the verified bytes when the
+            # derived output is published.
+            _verify_source_artifacts(output_dir, source_manifest)
+            published = _resolve_experiment_output_dir(selected_root / derived_name, selected_root)
+            if os.path.lexists(published):
+                raise FileExistsError("Refusing to overwrite an existing finalized output.")
+            os.rename(staging, published)
+            staging_claimed = False
+            published_stat = published.stat()
+            published_identity = (int(published_stat.st_dev), int(published_stat.st_ino))
+            _load_verified_artifacts(published, derived_manifest)
+            record.update({"status": "complete", "error_category": None, "artifacts": derived_manifest})
             _write_provenance_state(record, restricted_root=selected_root, record_path=record_path)
     except Exception as exc:
-        record.update({"status": "failed", "error_category": _safe_error_category(exc)})
+        cleanup_error: Exception | None = None
+        if staging_claimed and staging is not None:
+            try:
+                _remove_owned_staging(staging, selected_root, staging_identity)
+            except Exception as cleanup_exc:
+                cleanup_error = cleanup_exc
+        if published_identity is not None and published is not None:
+            try:
+                _remove_owned_published_output(published, selected_root, published_identity)
+            except Exception as cleanup_exc:
+                cleanup_error = cleanup_exc
+        record.update({
+            "status": "failed",
+            "error_category": _safe_error_category(cleanup_error or exc),
+            "artifacts": None,
+        })
         try:
             _write_provenance_state(record, restricted_root=selected_root, record_path=record_path)
         except Exception:
@@ -2170,15 +2424,84 @@ def finalize_existing_outputs(
     return summary
 
 
-def _finalize_verified(verified: _VerifiedPreparation, output_dir: Path) -> dict[str, Any]:
+@_safe_api_errors
+def verify_finalized_output(
+    finalized_dir: Path, *, restricted_root: Path | None = None,
+) -> dict[str, Any]:
+    """Check a finalized output against the finalize record that published it.
+
+    The directory must be a ``.token-limit-finalized-<attempt>`` child of the
+    restricted area, its record must be a complete finalize record, and its
+    file set and every SHA-256 must equal that record's manifest. A derived
+    file changed after publication fails here. Nothing is written.
+    """
+    selected_root = _selected_restricted_root(restricted_root)
+    provenance = _resolve_under_root(selected_root / "Provenance", selected_root, must_exist=True)
+    directory = _resolve_experiment_output_dir(finalized_dir, selected_root)
+    attempt_id = directory.name[len(FINALIZED_OUTPUT_PREFIX):]
+    if not directory.name.startswith(FINALIZED_OUTPUT_PREFIX) or not HEX32.fullmatch(attempt_id):
+        raise ValueError("Finalized output location is invalid.")
+    record_path = _resolve_under_root(provenance / _run_record_name(attempt_id), selected_root, must_exist=True)
+    if _is_reparse_or_link(record_path.lstat()):
+        raise ValueError("Finalize provenance is not a regular file.")
+    record = _read_preparation_json(record_path, PROVENANCE_RECORD_MAX_BYTES)
+    if (
+        set(record) != PROVENANCE_RECORD_ALLOWED_FIELDS
+        or type(record.get("schema_version")) is not int or record["schema_version"] != RUN_RECORD_SCHEMA
+        or record.get("attempt_id") != attempt_id
+        or record.get("operation") != "finalize"
+        or record.get("status") != "complete"
+    ):
+        raise ValueError("Finalize provenance does not vouch for this output.")
+    manifest = _validate_artifact_manifest(
+        record.get("artifacts"), role="derived", directory_name=directory.name,
+    )
+    if manifest["source_attempt_id"] != record.get("source_attempt_id"):
+        raise ValueError("Finalize provenance does not vouch for this output.")
+    _load_verified_artifacts(directory, manifest)
+    return {
+        "status": "verified",
+        "finalize_attempt_id": attempt_id,
+        "source_attempt_id": manifest["source_attempt_id"],
+        "file_count": len(manifest["files"]),
+    }
+
+
+def _verify_source_artifacts(source_dir: Path, manifest: Mapping[str, Any]) -> dict[str, bytes]:
+    try:
+        return _load_verified_artifacts(source_dir, manifest)
+    except ValueError as exc:
+        raise _SourceArtifactMismatch(str(exc)) from None
+
+
+def _parse_artifact_json(data: bytes) -> Any:
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError, ValueError):
+        raise ValueError(ARTIFACT_READ_FAILURE) from None
+
+
+def _finalize_verified(
+    verified: _VerifiedPreparation, source_dir: Path, staging_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Derive outputs into ``staging_dir`` from verified source bytes only."""
     verified = _require_verified(verified, "finalize")
+    if staging_dir is None:
+        raise ValueError("Finalize requires its own staging directory.")
     rows = verified.copy_rows()
+    source_manifest = verified.source_run["artifacts"]
+    try:
+        _validate_artifact_manifest(
+            source_manifest, role="source", directory_name=source_dir.name,
+            max_raw_files=len(rows) * REQUIRED_ATTEMPTS,
+        )
+    except ValueError as exc:
+        raise _SourceArtifactMismatch(str(exc)) from None
+    source = _verify_source_artifacts(source_dir, source_manifest)
     baseline = copy.deepcopy(dict(verified.baseline))
     prior_comparison_path = verified.snapshot_paths["prior_success_failure_comparison"]
-    results_path = _resolve_under_root(output_dir / "experiment_results.json", output_dir, must_exist=True)
-    summary_path = _resolve_under_root(output_dir / "experiment_summary.json", output_dir, must_exist=True)
-    results = _read_bounded_json(results_path, RESULTS_JSON_MAX_BYTES)
-    summary = _read_bounded_json(summary_path, SUMMARY_JSON_MAX_BYTES)
+    results = _parse_artifact_json(source["experiment_results.json"])
+    summary = _parse_artifact_json(source["experiment_summary.json"])
     if (
         not isinstance(results, list)
         or not isinstance(summary, dict)
@@ -2188,6 +2511,12 @@ def _finalize_verified(verified: _VerifiedPreparation, output_dir: Path) -> dict
         or summary.get("target_block_ids") != [row["block_id"] for row in rows]
     ):
         raise ValueError("Existing token-limit result file is incomplete or malformed.")
+    raw_records = [
+        _parse_artifact_json(data) for name, data in sorted(source.items())
+        if name.startswith(f"{RAW_ARTIFACT_DIR}/")
+    ]
+    if any(not isinstance(record, dict) for record in raw_records):
+        raise ValueError("Raw-response archive entry is malformed.")
     for result in results:
         result["baseline_512_attempts"] = baseline[result["block_id"]]
     summary.update({
@@ -2196,7 +2525,6 @@ def _finalize_verified(verified: _VerifiedPreparation, output_dir: Path) -> dict
         "baseline_512_generation_duration_seconds": round(sum(float(a.get("generation_duration_seconds") or 0) for r in results for a in r["baseline_512_attempts"]), 3),
         "experiment_1024_generation_duration_seconds": round(sum(float(a.get("generation_duration_seconds") or 0) for r in results for a in r["attempts"]), 3),
     })
-    raw_records = _read_raw_records(output_dir, max_records=len(rows) * REQUIRED_ATTEMPTS)
     summary["experiment_length_valid_response_count"] = sum(d.get("done_reason") == "length" and d.get("status") == "success" for d in raw_records)
     summary["experiment_length_response_count"] = sum(d.get("done_reason") == "length" for d in raw_records)
     summary["prior_512_context_length_valid_success_count"] = _prior_512_length_valid_count(prior_comparison_path)
@@ -2204,13 +2532,13 @@ def _finalize_verified(verified: _VerifiedPreparation, output_dir: Path) -> dict
     summary["generation_duration_delta_seconds"] = round(summary["experiment_1024_generation_duration_seconds"] - summary["baseline_512_generation_duration_seconds"], 3)
     summary["request_duration_delta_percent"] = round(100 * summary["request_duration_delta_seconds"] / summary["baseline_512_request_duration_seconds"], 2) if summary["baseline_512_request_duration_seconds"] else None
     summary["generation_duration_delta_percent"] = round(100 * summary["generation_duration_delta_seconds"] / summary["baseline_512_generation_duration_seconds"], 2) if summary["baseline_512_generation_duration_seconds"] else None
-    _write_json_atomic(results_path, results)
+    _write_json_atomic(staging_dir / "experiment_results.json", results)
     result_fields = ["block_id", "model_prediction", "anomaly_score", "ground_truth_label", "attempt_count", "valid_explanation_count", "status", "explanations", "attempts"]
-    _write_csv(output_dir / "experiment_results.csv", _csv_rows(results), result_fields)
+    _write_csv(staging_dir / "experiment_results.csv", _csv_rows(results), result_fields)
     comparison = _comparison_rows(results)
-    _write_csv(output_dir / "comparison_512_vs_1024.csv", _csv_rows(comparison), list(comparison[0].keys()))
-    _write_json_atomic(summary_path, summary)
-    (output_dir / "experiment_report.md").write_text(_render_report(summary, results), encoding="utf-8", newline="\n")
+    _write_csv(staging_dir / "comparison_512_vs_1024.csv", _csv_rows(comparison), list(comparison[0].keys()))
+    _write_json_atomic(staging_dir / "experiment_summary.json", summary)
+    (staging_dir / "experiment_report.md").write_text(_render_report(summary, results), encoding="utf-8", newline="\n")
     return summary
 
 
@@ -2345,6 +2673,10 @@ def _run_pipeline(
                 staging_output_claimed = False
                 mark_failed_consumption()
                 return _PipelineOutcome(1, category="incomplete_or_invalid_results")
+            # Bind the exact output bytes to this run before they are published.
+            source_manifest = _build_artifact_manifest(
+                staging_output, role="source", directory_name=output_path.name,
+            )
             if output_path.exists():
                 raise FileExistsError("Refusing to overwrite existing restricted output.")
             os.rename(staging_output, output_path)
@@ -2352,8 +2684,10 @@ def _run_pipeline(
             published_output = True
             output_stat = output_path.stat()
             published_identity = (int(output_stat.st_dev), int(output_stat.st_ino))
+            _load_verified_artifacts(output_path, source_manifest)
             provenance_record["status"] = "complete"
             provenance_record["error_category"] = None
+            provenance_record["artifacts"] = source_manifest
             _write_provenance_state(
                 provenance_record,
                 restricted_root=restricted_root,
@@ -2379,6 +2713,7 @@ def _run_pipeline(
                 cleanup_error = cleanup_exc
         mark_failed_consumption()
         provenance_record["status"] = "failed"
+        provenance_record["artifacts"] = None
         category = _safe_error_category(cleanup_error or exc)
         provenance_record["error_category"] = category
         provenance_update_failed = False
@@ -2582,7 +2917,7 @@ def _recover_running_provenance(root: Path, provenance: Path, *, apply: bool) ->
             continue
         if record.get("status") != "running":
             continue
-        if record.get("schema_version") != LOCKED_RECORD_SCHEMA or type(record.get("schema_version")) is not int:
+        if record.get("schema_version") != RUN_RECORD_SCHEMA or type(record.get("schema_version")) is not int:
             # A running record from an earlier runner (possibly without the lock) is
             # never rewritten: its process may still be alive.
             items.append(_recovery_item("legacy_operation_record", path.name, "manual_review_required"))
@@ -2602,6 +2937,48 @@ def _recover_running_provenance(root: Path, provenance: Path, *, apply: bool) ->
             items.append(_recovery_item("operation_record", path.name, "update_failed"))
         else:
             items.append(_recovery_item("operation_record", path.name, "marked_failed"))
+    return items
+
+
+def _recover_finalized_outputs(root: Path, provenance: Path, *, apply: bool) -> list[dict[str, str]]:
+    """Report finalized outputs that no complete finalize record vouches for.
+
+    A finalize interrupted between publishing its directory and recording it
+    as complete leaves output that nothing binds. It is never trusted or
+    deleted automatically: it is marked INVALID_OUTPUT and left for review.
+    """
+    items = []
+    with os.scandir(root) as entries:
+        candidates = sorted(
+            (entry for entry in entries if entry.name.startswith(FINALIZED_OUTPUT_PREFIX)),
+            key=lambda entry: entry.name,
+        )
+    for entry in candidates:
+        attempt_id = entry.name[len(FINALIZED_OUTPUT_PREFIX):]
+        trusted = False
+        try:
+            record_path = provenance / _run_record_name(attempt_id)
+            if not _is_reparse_or_link(record_path.lstat()):
+                record = _read_preparation_json(record_path, PROVENANCE_RECORD_MAX_BYTES)
+                _validate_artifact_manifest(record.get("artifacts"), role="derived", directory_name=entry.name)
+                trusted = (
+                    type(record.get("schema_version")) is int and record["schema_version"] == RUN_RECORD_SCHEMA
+                    and record.get("attempt_id") == attempt_id
+                    and record.get("operation") == "finalize"
+                    and record.get("status") == "complete"
+                )
+        except (OSError, ValueError):
+            trusted = False
+        if trusted:
+            continue
+        if apply:
+            try:
+                plain = not _is_reparse_or_link(entry.stat(follow_symlinks=False)) and entry.is_dir(follow_symlinks=False)
+            except OSError:
+                plain = False
+            if plain:
+                _write_invalid_marker(Path(entry.path), "INVALID_OUTPUT")
+        items.append(_recovery_item("unverified_finalize_output", entry.name, "manual_review_required"))
     return items
 
 
@@ -2628,6 +3005,7 @@ def _recover_interrupted(restricted_root: Path | None, *, apply: bool) -> dict[s
         items = (
             _recover_claimed_preparations(root, provenance, apply=apply)
             + _recover_running_provenance(root, provenance, apply=apply)
+            + _recover_finalized_outputs(root, provenance, apply=apply)
             + _recover_abandoned_directories(root, apply=apply)
         )
         needs_review = any(item["outcome"] in RECOVERY_FAILURE_OUTCOMES for item in items)

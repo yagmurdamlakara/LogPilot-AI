@@ -545,6 +545,14 @@ def test_provenance_hash_and_record_exclude_block_id_values(tmp_path):
         preparation_id="3" * 32,
         preparation_manifest_sha256="1" * 64,
     )
+    # A complete record must bind its output artifacts.
+    with pytest.raises(ValueError, match="artifact manifest"):
+        experiment._write_provenance_record(record, provenance_dir, _test_allowed_root=tmp_path)
+    record["artifacts"] = {
+        "schema_version": experiment.ARTIFACT_MANIFEST_SCHEMA, "role": "source",
+        "directory": "synthetic-run",
+        "files": {name: "4" * 64 for name in experiment.OUTPUT_ARTIFACT_FILES},
+    }
 
     path = experiment._write_provenance_record(
         record, provenance_dir, _test_allowed_root=tmp_path,
@@ -1823,25 +1831,43 @@ def test_finalize_rejects_inputs_changed_after_the_run(tmp_path, monkeypatch):
     assert _rejection_reason(error) == ("ValueError", "Preparation consumption record is invalid.")
 
 
-@pytest.mark.parametrize("artifact", ["experiment_results.json", "experiment_summary.json", "raw"])
+@pytest.mark.parametrize("artifact", ["experiment_results.json", "experiment_summary.json"])
 def test_finalize_json_reads_are_size_bounded(tmp_path, monkeypatch, artifact):
     restricted, _provenance, block_file, output, _run_record = _complete_run(tmp_path, monkeypatch)
-    monkeypatch.setattr(experiment, "RESULTS_JSON_MAX_BYTES", 64)
-    monkeypatch.setattr(experiment, "SUMMARY_JSON_MAX_BYTES", 64)
-    monkeypatch.setattr(experiment, "RAW_RECORD_MAX_BYTES", 64)
-    if artifact == "raw":
-        monkeypatch.setattr(experiment, "RESULTS_JSON_MAX_BYTES", 32 * 1024 * 1024)
-        monkeypatch.setattr(experiment, "SUMMARY_JSON_MAX_BYTES", 1024 * 1024)
-        raw_dir = output / "raw_responses"
-        raw_dir.mkdir()
-        (raw_dir / "oversized.json").write_text(json.dumps({"padding": "x" * 1024}), encoding="utf-8")
-    before = (output / "experiment_summary.json").read_bytes()
+    limit = "RESULTS_JSON_MAX_BYTES" if artifact == "experiment_results.json" else "SUMMARY_JSON_MAX_BYTES"
+    monkeypatch.setattr(experiment, limit, 64)
+    before = {path.name: path.read_bytes() for path in output.iterdir()}
     with pytest.raises(ValueError, match="Token-limit input or validation failed") as error:
         experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
     assert _rejection_reason(error) == (
-        "ValueError", "Restricted JSON artifact is missing, oversized, or malformed.",
+        "_SourceArtifactMismatch", "Restricted JSON artifact is missing, oversized, or malformed.",
     )
-    assert (output / "experiment_summary.json").read_bytes() == before
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == before
+
+
+def test_finalize_raw_record_reads_are_size_bounded(tmp_path, monkeypatch):
+    _evaluation, restricted, _inputs, _provenance, block_file = _prepare_cli_inputs(tmp_path)
+    _install_fake_inputs(monkeypatch, rows=[_row()], baseline=_baseline())
+    _install_fake_analyzer(monkeypatch)
+    real_execute = experiment._execute_verified
+
+    def execute_with_raw_record(verified, staging, **kwargs):
+        summary = real_execute(verified, staging, **kwargs)
+        (staging / "raw_responses").mkdir()
+        (staging / "raw_responses" / f"{'d' * 32}.json").write_text(
+            json.dumps({"padding": "x" * 1024}), encoding="utf-8",
+        )
+        return summary
+
+    monkeypatch.setattr(experiment, "_execute_verified", execute_with_raw_record)
+    output = restricted / "raw-run"
+    experiment.run_experiment(block_file, output, restricted_root=restricted)
+    monkeypatch.setattr(experiment, "RAW_RECORD_MAX_BYTES", 64)
+    with pytest.raises(ValueError, match="Token-limit input or validation failed") as error:
+        experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    assert _rejection_reason(error) == (
+        "_SourceArtifactMismatch", "Restricted JSON artifact is missing, oversized, or malformed.",
+    )
 
 
 def test_bounded_reader_never_reads_past_the_limit(tmp_path, monkeypatch):
