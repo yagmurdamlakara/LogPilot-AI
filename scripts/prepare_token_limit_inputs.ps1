@@ -7,6 +7,69 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Assert-WindowsPowerShellDesktop {
+    param(
+        [string]$Edition = $PSVersionTable.PSEdition,
+        [int]$Major = $PSVersionTable.PSVersion.Major
+    )
+
+    # The preparer relies on .NET Framework APIs, for example
+    # Directory.CreateDirectory(string, DirectorySecurity), that PowerShell 7 on
+    # .NET does not provide. Under pwsh a DryRun could pass while Prepare would
+    # fail halfway, so refuse before anything is read, locked or created.
+    if ($Edition -ne 'Desktop' -or $Major -ne 5) {
+        throw 'WINDOWS_POWERSHELL_5_1_REQUIRED'
+    }
+}
+
+function Use-InboxPowerShellModules {
+    param([Parameter(Mandatory)][string]$ScriptPath)
+
+    # Every command this script calls must come from Windows PowerShell itself.
+    # Commands such as Get-Acl and Get-FileHash are autoloaded through
+    # PSModulePath, which a PowerShell 7 parent passes on with its own module
+    # directories, and which includes user-writable module directories. A
+    # module found there first would replace the ACL and hash checks. The
+    # module path is pinned to the in-box directory, the in-box modules are
+    # imported by full path, and every command name in this script is then
+    # resolved and must belong to them.
+    $inbox = [IO.Path]::GetFullPath([IO.Path]::Combine($PSHOME, 'Modules'))
+    $env:PSModulePath = $inbox
+    foreach ($name in @('Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Security')) {
+        Import-Module -Name ([IO.Path]::Combine($inbox, $name, "$name.psd1")) -Force -ErrorAction Stop
+    }
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) { throw 'POWERSHELL_MODULE_UNTRUSTED' }
+    $ownFunctions = @($ast.FindAll({
+        param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+    }, $true) | ForEach-Object { $_.Name })
+    $commandNames = @($ast.FindAll({
+        param($node) $node -is [System.Management.Automation.Language.CommandAst]
+    }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -and $_ -notin $ownFunctions } | Sort-Object -Unique)
+    # The in-box Management, Utility and Security modules report $PSHOME itself
+    # as their module base; other in-box modules live under $PSHOME\Modules.
+    $psHomeBase = [IO.Path]::GetFullPath($PSHOME).TrimEnd('\')
+    $inboxPrefix = $inbox.TrimEnd('\') + '\'
+    foreach ($commandName in $commandNames) {
+        $command = Get-Command -Name $commandName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $command -and $command.CommandType -eq 'Alias') { $command = $command.ResolvedCommand }
+        if ($null -eq $command) { throw 'POWERSHELL_MODULE_UNTRUSTED' }
+        $core = $command.CommandType -eq 'Cmdlet' -and $command.ModuleName -eq 'Microsoft.PowerShell.Core'
+        $inboxModule = $false
+        if ($null -ne $command.Module -and -not [string]::IsNullOrEmpty($command.Module.ModuleBase)) {
+            $base = [IO.Path]::GetFullPath($command.Module.ModuleBase).TrimEnd('\')
+            $inboxModule = $base.Equals($psHomeBase, [StringComparison]::OrdinalIgnoreCase) -or
+                ($base + '\').StartsWith($inboxPrefix, [StringComparison]::OrdinalIgnoreCase)
+        }
+        if (-not ($core -or $inboxModule)) { throw 'POWERSHELL_MODULE_UNTRUSTED' }
+    }
+}
+
+Assert-WindowsPowerShellDesktop
+Use-InboxPowerShellModules -ScriptPath $PSCommandPath
+
 if ($DryRun.IsPresent -eq $Prepare.IsPresent) {
     throw 'Specify exactly one mode: -DryRun or -Prepare.'
 }

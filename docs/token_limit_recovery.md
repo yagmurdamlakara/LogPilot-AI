@@ -7,6 +7,20 @@ This document covers `scripts/run_token_limit_experiment.py` and `scripts/prepar
 - removing a finished package so that Prepare can run again;
 - why a package only runs with the exact code it was prepared with.
 
+## Starting the preparer: Windows PowerShell 5.1 only
+
+The preparer uses .NET Framework APIs, for example `Directory.CreateDirectory(string, DirectorySecurity)`, which PowerShell 7 (`pwsh`) does not provide. Its first statement refuses any other host with `WINDOWS_POWERSHELL_5_1_REQUIRED`, before it reads, locks or creates anything.
+
+Start it with Windows PowerShell from the system directory, from any shell, including a `pwsh` terminal:
+
+```powershell
+& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File .\scripts\prepare_token_limit_inputs.ps1 -DryRun
+```
+
+Do not use `pwsh -File`, and do not dot-source the script into a `pwsh` session. The Python runner already starts Windows PowerShell 5.1 from the system directory for its ACL checks, with that host's own module path.
+
+A `pwsh` parent passes its own `PSModulePath` to `powershell.exe`. The preparer therefore pins `PSModulePath` to `$PSHOME\Modules` and imports the in-box Management, Utility and Security modules by full path. It then checks that every command it calls comes from Windows PowerShell itself. A module elsewhere on the path, including a user-writable one, cannot replace `Get-Acl` or `Get-FileHash`; such a command stops the preparer with `POWERSHELL_MODULE_UNTRUSTED`.
+
 ## Locks
 
 | Lock file (in `Restricted`) | Held by | Purpose |
@@ -222,7 +236,15 @@ To check a finalized directory later:
 .\.venv\Scripts\python.exe -c "from pathlib import Path; from scripts.run_token_limit_experiment import verify_finalized_output as v; print(v(Path(r'<Restricted>\.token-limit-finalized-<id>'), restricted_root=Path(r'<Restricted>')))"
 ```
 
-The check fails for a changed, added or missing derived file, and for a directory whose finalize record is not complete.
+The check reads only; it writes nothing. It does not trust what the finalize record says about its source and proves the chain again from the files on disk now:
+
+1. The finalize record is complete and is a single-link regular file. The derived files match its manifest exactly.
+2. The source run record named by `source_attempt_id` still exists as a single-link regular file. It is the complete schema 3 `run` record of the same preparation, manifest and input hashes, and it carries a valid source manifest.
+3. The digest of that source manifest equals the derived manifest's `source_artifacts_sha256`.
+4. The preparation's consumption record is still `CONSUMED` by that run, for that output directory.
+5. The source output directory still holds exactly the source manifest's files and bytes.
+
+A deleted, failed, rewritten or hard-linked record, a changed consumption record, or a changed source file makes the check fail.
 
 ### Repeating finalize
 
