@@ -14,6 +14,7 @@ from typing import Any
 
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$")
 _DONE_REASONS = frozenset({"stop", "length"})
+MAX_OLLAMA_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
 def _safe_model_name(value: Any, fallback: Any = None) -> str | None:
@@ -270,7 +271,15 @@ class OllamaClient:
         http_status: int | None = None
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                envelope_bytes = response.read()
+                envelope_bytes = response.read(MAX_OLLAMA_RESPONSE_BYTES + 1)
+                if len(envelope_bytes) > MAX_OLLAMA_RESPONSE_BYTES:
+                    raise OllamaProtocolError(
+                        "Ollama response exceeded the configured size limit.",
+                        attempt_id=attempt_id,
+                        block_id=block_id,
+                        model=self.model,
+                        request_duration_seconds=time.perf_counter() - started,
+                    )
         except urllib.error.HTTPError as exc:
             http_status = int(exc.code)
             exc.close()
