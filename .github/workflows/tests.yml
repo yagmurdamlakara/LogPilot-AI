@@ -1,0 +1,95 @@
+name: Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches:
+      - main
+      - "feature/**"
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run test suite
+        run: python -m pytest -q
+
+  windows-security:
+    # Runs the Windows-only security tests on their own so the log shows what
+    # really ran: Pester 3.4.0 under Windows PowerShell 5.1, the real NTFS ACL
+    # tests, and the PowerShell 7 refusal test (the runner has pwsh).
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Report runner capabilities (informational)
+        shell: powershell
+        run: |
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $admin = (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          "User: $($identity.Name); elevated administrator: $admin"
+          "Windows PowerShell: $($PSVersionTable.PSVersion)"
+          $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+          if ($pwsh) { "pwsh: $($pwsh.Source)" } else { 'pwsh: NOT FOUND' }
+          "Pester modules: " + ((Get-Module -ListAvailable Pester | ForEach-Object { $_.Version }) -join ', ')
+          $privileges = (whoami /priv) | Select-String 'SeCreateSymbolicLinkPrivilege|SeRestorePrivilege|SeTakeOwnershipPrivilege'
+          $privileges
+          $privilegeText = ($privileges | ForEach-Object { ($_.Line -replace '\s+', ' ').Trim() }) -join ' ; '
+          Write-Host "::notice title=Runner token (informational)::admin=$admin ; $privilegeText"
+          $probe = Join-Path $env:RUNNER_TEMP 'symlink-probe'
+          New-Item -ItemType Directory -Force -Path $probe | Out-Null
+          try {
+            New-Item -ItemType SymbolicLink -Path (Join-Path $probe 'link') -Target $probe -ErrorAction Stop | Out-Null
+            'Directory symlink creation: AVAILABLE'
+          } catch { "Directory symlink creation: NOT available ($($_.Exception.GetType().Name))" }
+          $volume = Get-Volume -DriveLetter ($env:RUNNER_TEMP.Substring(0,1))
+          "RUNNER_TEMP volume file system: $($volume.FileSystem)"
+
+      - name: Pester 3.4.0 (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\.github\scripts\run_pester_3_4_0.ps1
+
+      - name: Windows security tests (pytest, per-test log)
+        run: >
+          python -m pytest -v -rA -p no:cacheprovider --junitxml=windows-security-junit.xml
+          tests/llm/test_prepare_token_limit_validator.py
+          tests/llm/test_token_limit_ntfs_acl.py
+          tests/llm/test_token_limit_finalize_integrity.py
+          "tests/llm/test_token_limit_experiment.py::test_symlink_escape_is_rejected_or_skipped_when_creation_is_unavailable"
+          "tests/llm/test_token_limit_experiment.py::test_evaluation_root_rejects_symlink_or_skips_when_unavailable"
+          "tests/llm/test_token_limit_experiment.py::test_junction_escape_is_rejected_or_skipped_when_unavailable"
+          "tests/llm/test_token_limit_experiment.py::test_evaluation_root_rejects_junction"
+
+      - name: Check that required security tests ran (not skipped)
+        if: always()
+        run: python .github/scripts/check_windows_security_junit.py windows-security-junit.xml
