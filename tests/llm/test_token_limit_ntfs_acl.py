@@ -253,6 +253,56 @@ def test_real_gate_runs_with_a_path_that_lacks_windows_powershell(ntfs_tmp_path,
     experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
 
 
+def _poisoned_module_path(directory: Path) -> str:
+    """A PSModulePath like the one PowerShell 7 hands to its child processes.
+
+    Its Microsoft.PowerShell.Security targets PowerShell 7 only, so Windows
+    PowerShell 5.1 cannot load it; a second module would leave a marker file
+    if anything imported it.
+    """
+    security = directory / "Microsoft.PowerShell.Security"
+    security.mkdir(parents=True)
+    (security / "Microsoft.PowerShell.Security.psd1").write_text(
+        "@{ ModuleVersion = '7.0.0.0'; GUID = 'a94c8c7e-9810-47c0-b8af-65089c13a35a'; "
+        "CompatiblePSEditions = @('Core'); PowerShellVersion = '7.0'; CmdletsToExport = @('Get-Acl') }",
+        encoding="utf-8",
+    )
+    planted = directory / "Planted"
+    planted.mkdir()
+    marker = directory / "planted-module-ran.txt"
+    (planted / "Planted.psm1").write_text(
+        f"Set-Content -LiteralPath {_ps_literal(marker)} -Value 'ran'\nfunction ConvertTo-Json {{ '{{}}' }}\n",
+        encoding="utf-8",
+    )
+    return str(directory)
+
+
+def test_real_gate_ignores_an_inherited_powershell_7_module_path(ntfs_tmp_path, monkeypatch):
+    """GitHub Actions runs steps in pwsh, whose PSModulePath reaches Python."""
+    restricted = _build_package(ntfs_tmp_path)
+    modules = ntfs_tmp_path / "ps7-modules"
+    monkeypatch.setenv("PSModulePath", _poisoned_module_path(modules) + os.pathsep + os.environ.get("PSModulePath", ""))
+    experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
+    assert not (modules / "planted-module-ran.txt").exists()
+    # The weakened-ACL rejection still comes from the real probe, not from a load failure.
+    _run_powershell(
+        f"Set-DaclOnly -Path {_ps_literal(restricted / 'Inputs')} "
+        "-Change { param($acl) $acl.AddAccessRule((New-SyntheticRule 'S-1-5-32-545' 'ContainerInherit, ObjectInherit')) }"
+    )
+    with pytest.raises(ValueError, match="ACE count"):
+        experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
+
+
+def test_powershell_environment_replaces_only_the_module_path(monkeypatch):
+    monkeypatch.setenv("PSModulePath", r"C:\Program Files\PowerShell\7\Modules")
+    monkeypatch.setenv("LOGPILOT_SYNTHETIC_MARKER", "kept")
+    powershell = experiment.windows_powershell_executable()
+    environment = experiment.windows_powershell_environment(powershell)
+    assert [key for key in environment if key.upper() == "PSMODULEPATH"] == ["PSModulePath"]
+    assert environment["PSModulePath"] == str(Path(powershell).parent / "Modules")
+    assert environment["LOGPILOT_SYNTHETIC_MARKER"] == "kept"
+
+
 @pytest.mark.parametrize("target", ["inputs", "raw_log"])
 def test_real_probe_rejects_an_untrusted_owner_or_skips_without_privilege(ntfs_tmp_path, target):
     """Real ownership check. Assigning another owner needs SeRestorePrivilege.
