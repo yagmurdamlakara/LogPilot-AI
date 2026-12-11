@@ -2444,7 +2444,7 @@ def verify_finalized_output(
     if not directory.name.startswith(FINALIZED_OUTPUT_PREFIX) or not HEX32.fullmatch(attempt_id):
         raise ValueError("Finalized output location is invalid.")
     record_path = _resolve_under_root(provenance / _run_record_name(attempt_id), selected_root, must_exist=True)
-    if _is_reparse_or_link(record_path.lstat()):
+    if not _is_single_regular_file(record_path):
         raise ValueError("Finalize provenance is not a regular file.")
     record = _read_preparation_json(record_path, PROVENANCE_RECORD_MAX_BYTES)
     if (
@@ -2461,12 +2461,89 @@ def verify_finalized_output(
     if manifest["source_attempt_id"] != record.get("source_attempt_id"):
         raise ValueError("Finalize provenance does not vouch for this output.")
     _load_verified_artifacts(directory, manifest)
+    source_manifest = _verify_finalize_source_chain(selected_root, provenance, record, manifest)
     return {
         "status": "verified",
         "finalize_attempt_id": attempt_id,
         "source_attempt_id": manifest["source_attempt_id"],
         "file_count": len(manifest["files"]),
+        "source_file_count": len(source_manifest["files"]),
     }
+
+
+def _is_single_regular_file(path: Path) -> bool:
+    """A plain file with one link: no symlink, junction, reparse point or hard-link alias."""
+    try:
+        metadata = path.lstat()
+    except OSError:
+        return False
+    return (
+        not _is_reparse_or_link(metadata) and stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+    )
+
+
+def _verify_finalize_source_chain(
+    root: Path, provenance: Path, record: Mapping[str, Any], manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Re-prove, from the records on disk now, what the finalize record claims.
+
+    A finalize record names its source run and a digest of that run's source
+    manifest. This walks the chain again instead of trusting the claim:
+    the source run record must still be the complete run record of the same
+    preparation and inputs, its manifest digest must equal the one the derived
+    manifest carries, the preparation's consumption record must still be
+    CONSUMED by that run for that output, and the source output directory must
+    still hold exactly the source manifest's bytes.
+    """
+    source_attempt_id = manifest["source_attempt_id"]
+    preparation_id = record.get("preparation_id")
+    manifest_sha256 = record.get("preparation_manifest_sha256")
+    input_hashes = record.get("input_sha256")
+    if (
+        not isinstance(preparation_id, str) or not HEX32.fullmatch(preparation_id)
+        or not isinstance(manifest_sha256, str) or not HEX64.fullmatch(manifest_sha256)
+        or not isinstance(input_hashes, dict) or not input_hashes
+    ):
+        raise ValueError("Finalize provenance does not vouch for this output.")
+    try:
+        source_path = _resolve_under_root(
+            provenance / _run_record_name(source_attempt_id), root, must_exist=True,
+        )
+        if not _is_single_regular_file(source_path):
+            raise ValueError
+        source_record = _read_preparation_json(source_path, PROVENANCE_RECORD_MAX_BYTES)
+    except ValueError:
+        raise ValueError("Source run provenance for this finalized output is missing or invalid.") from None
+    try:
+        consumption_path = _resolve_under_root(
+            provenance / _consumption_record_name(preparation_id), root, must_exist=True,
+        )
+        if not _is_single_regular_file(consumption_path):
+            raise ValueError
+        consumption = _validate_consumption_record(
+            _read_preparation_json(consumption_path, PROVENANCE_RECORD_MAX_BYTES),
+            preparation_id=preparation_id, manifest_sha256=manifest_sha256, expected_status="CONSUMED",
+        )
+    except ValueError:
+        raise ValueError("Preparation consumption does not vouch for the source run.") from None
+    if consumption["attempt_id"] != source_attempt_id:
+        raise ValueError("Preparation consumption does not vouch for the source run.")
+    try:
+        source_record = _validate_source_run_record(
+            source_record, consumption=consumption, preparation_id=preparation_id,
+            manifest_sha256=manifest_sha256, input_hashes=input_hashes,
+        )
+    except ValueError:
+        raise ValueError("Source run provenance does not match the finalize record.") from None
+    source_manifest = source_record["artifacts"]
+    if _artifact_manifest_digest(source_manifest) != manifest["source_artifacts_sha256"]:
+        raise ValueError("Source artifact manifest digest does not match the finalized output.")
+    try:
+        source_dir = _resolve_experiment_output_dir(root / source_manifest["directory"], root)
+        _load_verified_artifacts(source_dir, source_manifest)
+    except ValueError:
+        raise ValueError("Source artifacts no longer match their recorded manifest.") from None
+    return source_manifest
 
 
 def _verify_source_artifacts(source_dir: Path, manifest: Mapping[str, Any]) -> dict[str, bytes]:

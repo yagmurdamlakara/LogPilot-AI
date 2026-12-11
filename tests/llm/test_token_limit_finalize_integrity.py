@@ -511,3 +511,134 @@ def test_schema_2_running_record_is_left_for_manual_review(tmp_path, monkeypatch
         ("legacy_operation_record", "manual_review_required"),
     ]
     assert run_record_path.read_bytes() == before
+
+
+# --- the verifier re-proves the source chain -----------------------------
+#
+# A finalize record names its source run and a digest of that run's source
+# manifest. verify_finalized_output must re-check that chain from the records
+# and files on disk now, not trust what the finalize record says about them.
+
+SOURCE_RECORD_MISSING = ("ValueError", "Source run provenance for this finalized output is missing or invalid.")
+SOURCE_RECORD_MISMATCH = ("ValueError", "Source run provenance does not match the finalize record.")
+SOURCE_DIGEST_MISMATCH = ("ValueError", "Source artifact manifest digest does not match the finalized output.")
+CONSUMPTION_MISMATCH = ("ValueError", "Preparation consumption does not vouch for the source run.")
+SOURCE_FILES_MISMATCH = ("ValueError", "Source artifacts no longer match their recorded manifest.")
+
+
+def _finalized(tmp_path, monkeypatch):
+    restricted, provenance, block_file, output, run_record_path = _complete_run(tmp_path, monkeypatch)
+    experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    [derived] = _finalized_dirs(restricted)
+    return restricted, provenance, output, run_record_path, derived
+
+
+def test_verifier_reports_the_verified_source_chain(tmp_path, monkeypatch):
+    restricted, _provenance, output, run_record_path, derived = _finalized(tmp_path, monkeypatch)
+    result = experiment.verify_finalized_output(derived, restricted_root=restricted)
+    run_record = _run_record(run_record_path)
+    assert result["status"] == "verified"
+    assert result["source_attempt_id"] == run_record["attempt_id"]
+    assert result["source_file_count"] == len(run_record["artifacts"]["files"]) == len(_tree_bytes(output))
+    # Verification writes nothing.
+    assert experiment.verify_finalized_output(derived, restricted_root=restricted) == result
+
+
+@pytest.mark.parametrize(("tamper", "reason"), [
+    (lambda r: r.update(status="failed", error_category="experiment_failure"), SOURCE_RECORD_MISMATCH),
+    (lambda r: r.update(operation="finalize", source_attempt_id="c" * 32), SOURCE_RECORD_MISMATCH),
+    (lambda r: r.update(preparation_id="b" * 32), SOURCE_RECORD_MISMATCH),
+    (lambda r: r["input_sha256"].update(raw_log="0" * 64), SOURCE_RECORD_MISMATCH),
+    (lambda r: r.update(schema_version=2), SOURCE_RECORD_MISMATCH),
+    (lambda r: r.update(artifacts=None), SOURCE_RECORD_MISMATCH),
+    (lambda r: r["artifacts"]["files"].update({"experiment_report.md": "0" * 64}), SOURCE_DIGEST_MISMATCH),
+], ids=["status-failed", "operation-finalize", "other-preparation", "other-inputs", "old-schema",
+        "no-manifest", "manifest-hash-changed"])
+def test_verifier_rejects_a_changed_source_run_record(tmp_path, monkeypatch, tamper, reason):
+    restricted, _provenance, _output, run_record_path, derived = _finalized(tmp_path, monkeypatch)
+    _rewrite_json(run_record_path, tamper)
+    with pytest.raises(ValueError) as error:
+        experiment.verify_finalized_output(derived, restricted_root=restricted)
+    assert _rejection_reason(error) == reason
+
+
+def test_verifier_rejects_a_missing_or_unreadable_source_run_record(tmp_path, monkeypatch):
+    restricted, _provenance, _output, run_record_path, derived = _finalized(tmp_path, monkeypatch)
+    run_record_path.write_text("not json", encoding="utf-8")
+    with pytest.raises(ValueError) as error:
+        experiment.verify_finalized_output(derived, restricted_root=restricted)
+    assert _rejection_reason(error) == SOURCE_RECORD_MISSING
+    run_record_path.unlink()
+    with pytest.raises(ValueError) as error:
+        experiment.verify_finalized_output(derived, restricted_root=restricted)
+    assert _rejection_reason(error) == SOURCE_RECORD_MISSING
+
+
+def test_verifier_rejects_a_finalize_record_redirected_to_another_run(tmp_path, monkeypatch):
+    restricted, provenance, _output, _run_record_path, derived = _finalized(tmp_path, monkeypatch)
+    record_path = provenance / f"token_limit_{derived.name[-32:]}.json"
+    other = "d" * 32
+
+    def redirect(record):
+        record["source_attempt_id"] = other
+        record["artifacts"]["source_attempt_id"] = other
+
+    _rewrite_json(record_path, redirect)
+    with pytest.raises(ValueError) as error:
+        experiment.verify_finalized_output(derived, restricted_root=restricted)
+    assert _rejection_reason(error) == SOURCE_RECORD_MISSING
+
+
+@pytest.mark.parametrize("tamper", ["failed", "claimed", "other-attempt", "deleted"])
+def test_verifier_rejects_a_consumption_record_that_no_longer_vouches(tmp_path, monkeypatch, tamper):
+    restricted, _provenance, _output, _run_record_path, derived = _finalized(tmp_path, monkeypatch)
+    path = _consumption_path(restricted)
+    if tamper == "deleted":
+        path.unlink()
+    else:
+        change = {"failed": {"status": "FAILED"}, "claimed": {"status": "CLAIMED"},
+                  "other-attempt": {"attempt_id": "e" * 32}}[tamper]
+        _rewrite_json(path, lambda record: record.update(change))
+    with pytest.raises(ValueError) as error:
+        experiment.verify_finalized_output(derived, restricted_root=restricted)
+    assert _rejection_reason(error) == CONSUMPTION_MISMATCH
+
+
+@pytest.mark.parametrize("tamper", ["changed-file", "added-file", "removed-file", "removed-directory"])
+def test_verifier_rejects_source_artifacts_changed_after_finalize(tmp_path, monkeypatch, tamper):
+    restricted, _provenance, output, _run_record_path, derived = _finalized(tmp_path, monkeypatch)
+    if tamper == "changed-file":
+        (output / "experiment_report.md").write_text("changed", encoding="utf-8")
+    elif tamper == "added-file":
+        (output / "extra.txt").write_text("x", encoding="utf-8")
+    elif tamper == "removed-file":
+        (output / "experiment_results.csv").unlink()
+    else:
+        for item in output.rglob("*"):
+            if item.is_file():
+                item.unlink()
+        for item in sorted(output.rglob("*"), reverse=True):
+            item.rmdir()
+        output.rmdir()
+    with pytest.raises(ValueError) as error:
+        experiment.verify_finalized_output(derived, restricted_root=restricted)
+    assert _rejection_reason(error) == SOURCE_FILES_MISMATCH
+
+
+@pytest.mark.parametrize("target", ["source-run", "consumption", "finalize"])
+def test_verifier_rejects_hard_linked_provenance_records(tmp_path, monkeypatch, target):
+    restricted, provenance, _output, run_record_path, derived = _finalized(tmp_path, monkeypatch)
+    path = {
+        "source-run": run_record_path,
+        "consumption": _consumption_path(restricted),
+        "finalize": provenance / f"token_limit_{derived.name[-32:]}.json",
+    }[target]
+    os.link(path, tmp_path / "alias.json")       # a second name outside Restricted for the same file
+    expected = {
+        "source-run": SOURCE_RECORD_MISSING,
+        "consumption": CONSUMPTION_MISMATCH,
+        "finalize": ("ValueError", "Finalize provenance is not a regular file."),
+    }[target]
+    with pytest.raises(ValueError) as error:
+        experiment.verify_finalized_output(derived, restricted_root=restricted)
+    assert _rejection_reason(error) == expected
