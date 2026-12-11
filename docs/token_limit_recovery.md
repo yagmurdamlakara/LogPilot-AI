@@ -25,7 +25,7 @@ Both locks work the same way:
 A lock-aware run that ended early leaves the following behind:
 
 - `Provenance\token-limit-input-consumption-<prep>.json` with `schema_version: 2` and status `CLAIMED`;
-- `Provenance\token_limit_<attempt>.json` with `schema_version: 2` and status `running`;
+- `Provenance\token_limit_<attempt>.json` with `schema_version: 3` and status `running`;
 - a `.token-limit-locked-snapshot-*` directory, which holds copies of restricted inputs;
 - a `.token-limit-locked-staging-<attempt>` directory.
 
@@ -57,9 +57,10 @@ Add `--evaluation-root <path>` if the default root is not used.
 Recovery acts only while it holds the operation lock. It takes these steps in order, and each step is safe to repeat:
 
 1. Schema 2 `CLAIMED` becomes `FAILED`. It never goes back to `READY`.
-2. Schema 2 `running` records become `failed` with `interrupted_operation`.
-3. It removes plain `.token-limit-locked-snapshot-*`, `.token-limit-locked-staging-*` and `.token-limit-retired-inputs-*` directories. Anything that is, or contains, a link or reparse point is never traversed or removed.
-4. It writes `Provenance\token-limit-recovery-<id>.json`.
+2. Schema 3 `running` run and finalize records become `failed` with `interrupted_operation`.
+3. A `.token-limit-finalized-*` directory without a complete finalize record that names it gets an `INVALID_OUTPUT` marker and is reported as `unverified_finalize_output`. It is never deleted or trusted.
+4. It removes plain `.token-limit-locked-snapshot-*`, `.token-limit-locked-staging-*` and `.token-limit-retired-inputs-*` directories. Anything that is, or contains, a link or reparse point is never traversed or removed.
+5. It writes `Provenance\token-limit-recovery-<id>.json`.
 
 ## Leftovers of runners without the operation lock
 
@@ -79,9 +80,9 @@ The new runner recognizes these leftovers and never changes them. It reports the
 |---|---|
 | `.token-limit-snapshot-*` and `.token-limit-run-staging-*` directories (old prefixes) | `legacy_snapshot_workspace`, `legacy_run_staging` |
 | A schema 1 consumption record with `CLAIMED` | `legacy_consumption_record` |
-| A schema 1 `running` record | `legacy_operation_record` |
+| A `running` run or finalize record of schema 1 or 2 (written before artifact manifests) | `legacy_operation_record` |
 
-Schema 1 records in a final state (`CONSUMED`, `FAILED`, `complete`, `failed`) need no action.
+Schema 1 records in a final state (`CONSUMED`, `FAILED`, `complete`, `failed`) need no action. A `complete` schema 1 or 2 run record can never be finalized, because it has no artifact manifest.
 
 **Manual procedure for legacy items.** No real token-limit run has been made yet, so none of these items is expected.
 
@@ -174,6 +175,73 @@ Limits:
 
 All three need write access to the repository or the virtual environment, which is outside this control's threat model.
 
+## Run outputs and finalize
+
+### What a run publishes
+
+A successful run publishes `Restricted\<output>\` once, by renaming its staging directory. It contains exactly the fixed allowlist:
+
+- `experiment_results.json`, `experiment_results.csv`, `comparison_512_vs_1024.csv`, `experiment_summary.json` and `experiment_report.md`;
+- with `--store-raw-responses`, `raw_responses\<attempt>.json` records.
+
+Before the rename, the runner hashes every file. After the rename, it checks the published copy against those hashes. Only then does it mark its run record `complete`. The record (`schema_version: 3`) carries the manifest in its `artifacts` field:
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | Artifact manifest schema, `1`. |
+| `role` | `source`. |
+| `directory` | The output name; it must equal the CONSUMED record's `output_name`. |
+| `files` | Relative path → SHA-256, for exactly the files above. |
+
+The record's own `attempt_id` ties the manifest to the run attempt. A failed or running record has `artifacts: null`.
+
+These files are the run's **source artifacts**. No token-limit operation writes them afterwards.
+
+### What finalize checks
+
+Finalize holds the operation lock and passes the same provenance gate as a run, with the consumption and run records in the locked snapshot. Before anything is derived:
+
+1. The CONSUMED record and the complete run record must match the verified preparation and input hashes.
+2. The run record must carry a valid source manifest for exactly this output directory. Records without one, including every schema 2 record written before manifests existed, are rejected.
+3. The output directory must hold exactly the manifest's files: no missing file, no added file, marker or subdirectory, no link or junction.
+4. Every file is read once, within its size limit, and its SHA-256 must equal the manifest. Finalize parses only these verified bytes, so a file changed after the check cannot reach the derivation.
+
+Any failure stops finalize with `source_artifact_mismatch` (or the gate's own reason). No source file is written, and no derived output is published.
+
+### What finalize publishes
+
+Derived outputs are written to `.token-limit-locked-staging-<finalize attempt>`. After the sources are checked once more, the staging directory is renamed to `Restricted\.token-limit-finalized-<finalize attempt>\`. Its copy is then checked against its own manifest, and the finalize record is marked `complete` with:
+
+- a `derived` manifest of the five files;
+- `source_attempt_id`, which names the run;
+- `source_artifacts_sha256`, a digest of the run's source manifest.
+
+To check a finalized directory later:
+
+```powershell
+.\.venv\Scripts\python.exe -c "from pathlib import Path; from scripts.run_token_limit_experiment import verify_finalized_output as v; print(v(Path(r'<Restricted>\.token-limit-finalized-<id>'), restricted_root=Path(r'<Restricted>')))"
+```
+
+The check fails for a changed, added or missing derived file, and for a directory whose finalize record is not complete.
+
+### Repeating finalize
+
+Finalize may run any number of times for a CONSUMED package while its `Inputs` exist. Every run has its own attempt, provenance record and `.token-limit-finalized-<attempt>` directory. Earlier derived outputs are never overwritten and never used as input; every finalize derives again from the verified source artifacts.
+
+### Interrupted finalize
+
+| Interrupted | Left behind | Recovery |
+|---|---|---|
+| Before publish | A `running` finalize record and a `.token-limit-locked-staging-*` directory | Marks the record `failed` and removes the staging directory. |
+| After publish, before `complete` | A `running` finalize record and an untrusted `.token-limit-finalized-*` directory | Marks the record `failed`, marks the directory `INVALID_OUTPUT` and reports it for review. |
+
+In both cases the source artifacts are untouched, and finalize can run again.
+
+### Limits
+
+- The manifests make changes detectable. They do not prevent them. Someone who can write `Restricted\Provenance` can change a result file and its manifest hash together. Nothing in a single-machine store can stop that; the NTFS DACLs on `Provenance` are the control for that case. The derived output then records a different `source_artifacts_sha256` than the original run, but only a copy of the original record kept elsewhere can reveal it.
+- Source artifacts are not made read-only on disk. Their integrity rests on the manifest check, not on file attributes.
+
 ## Manual review reference
 
 | Kind and outcome | Action |
@@ -183,4 +251,5 @@ All three need write access to the repository or the virtual environment, which 
 | `consumption_record` with `manual_review_required` | Treat the package as spent. Keep the file and never edit it to `READY`. Run a new Prepare. |
 | `consumption_record` or `operation_record` with `update_failed` | Fix the storage issue and run recovery again. |
 | `unverified_output` with `manual_review_required` | The process ended after publishing but before `CONSUMED` was recorded. The output has an `INVALID_OUTPUT` marker and can never be finalized. Review it, then archive or delete it inside `Restricted`. |
+| `unverified_finalize_output` with `manual_review_required` | A finalize ended after publishing its directory but before its record became `complete`. Nothing vouches for the directory and `verify_finalized_output` rejects it. The source artifacts are unaffected: run finalize again, then archive or delete the marked directory inside `Restricted`. |
 | `legacy_*` | Follow "Leftovers of runners without the operation lock" above. |
