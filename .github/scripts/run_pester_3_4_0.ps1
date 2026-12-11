@@ -2,7 +2,9 @@
 # Prints one line per test so the Actions log shows exactly what ran and how it ended.
 param(
     [string]$Path = 'tests\llm\test_prepare_token_limit_inputs.ps1',
-    [string]$ResultFile = 'pester-results.xml'
+    [string]$ResultFile = 'pester-results.xml',
+    # Name fragments of tests that must end Passed (not Inconclusive) for this run to succeed.
+    [string[]]$RequirePassedTests = @()
 )
 $ErrorActionPreference = 'Stop'
 
@@ -34,5 +36,12 @@ Write-Host ('passed={0} failed={1} pending/skipped={2} inconclusive={3}' -f $res
 if ($env:GITHUB_STEP_SUMMARY) {
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("### Pester 3.4.0 (Windows PowerShell 5.1)`n`npassed=$($result.PassedCount) failed=$($result.FailedCount) inconclusive=$inconclusive`n")
 }
+$notPassed = @()
+foreach ($fragment in $RequirePassedTests) {
+    $matched = @($result.TestResult | Where-Object { $_.Name -like "*$fragment*" })
+    if ($matched.Count -eq 0 -or @($matched | Where-Object { $_.Result -ne 'Passed' }).Count -gt 0) { $notPassed += $fragment }
+}
+foreach ($fragment in $notPassed) { Write-Host "::error title=Required Pester test did not pass::$fragment" }
+if ($notPassed.Count -gt 0) { exit 1 }
 if ($result.FailedCount -gt 0 -or $result.PassedCount -lt 1 -or ($result.PendingCount + $result.SkippedCount) -gt 0) { exit 1 }
 exit 0

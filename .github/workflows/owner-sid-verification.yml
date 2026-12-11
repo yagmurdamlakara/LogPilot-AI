@@ -1,0 +1,53 @@
+name: Owner SID verification (manual)
+
+# Manual only. Shows whether the untrusted-owner rejection can be verified on
+# real NTFS on a disposable GitHub-hosted Windows VM. It runs the account as it
+# is: no privilege is enabled and no security policy is changed. Green means the
+# rule was verified; red means it was not verified (or failed).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  owner-sid:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Report the token that will run the tests
+        shell: powershell
+        run: |
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $admin = (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $privileges = (whoami /priv) | Select-String 'SeRestorePrivilege|SeTakeOwnershipPrivilege'
+          $privileges
+          $privilegeText = ($privileges | ForEach-Object { ($_.Line -replace '\s+', ' ').Trim() }) -join ' ; '
+          Write-Host "::notice title=Owner test token::user=$($identity.Name) ; admin=$admin ; $privilegeText"
+
+      - name: Owner SID rejection (pytest, real NTFS)
+        run: >
+          python -m pytest -v -rA -p no:cacheprovider --junitxml=owner-sid-junit.xml
+          "tests/llm/test_token_limit_ntfs_acl.py::test_real_probe_rejects_an_untrusted_owner_or_skips_without_privilege"
+
+      - name: Require that both owner tests ran and passed
+        if: always()
+        run: python .github/scripts/check_owner_sid_junit.py owner-sid-junit.xml
+
+      - name: Owner SID rejection (Pester 3.4.0, preparer)
+        if: always()
+        shell: powershell
+        run: .\.github\scripts\run_pester_3_4_0.ps1 -RequirePassedTests 'rejects an untrusted owner'

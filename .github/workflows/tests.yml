@@ -62,7 +62,10 @@ jobs:
           $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
           if ($pwsh) { "pwsh: $($pwsh.Source)" } else { 'pwsh: NOT FOUND' }
           "Pester modules: " + ((Get-Module -ListAvailable Pester | ForEach-Object { $_.Version }) -join ', ')
-          whoami /priv | Select-String 'SeCreateSymbolicLinkPrivilege|SeRestorePrivilege|SeTakeOwnershipPrivilege'
+          $privileges = (whoami /priv) | Select-String 'SeCreateSymbolicLinkPrivilege|SeRestorePrivilege|SeTakeOwnershipPrivilege'
+          $privileges
+          $privilegeText = ($privileges | ForEach-Object { ($_.Line -replace '\s+', ' ').Trim() }) -join ' ; '
+          Write-Host "::notice title=Runner token (informational)::admin=$admin ; $privilegeText"
           $probe = Join-Path $env:RUNNER_TEMP 'symlink-probe'
           New-Item -ItemType Directory -Force -Path $probe | Out-Null
           try {
