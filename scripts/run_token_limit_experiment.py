@@ -42,6 +42,7 @@ from scripts.retry_failed_week3_llm_blocks import (  # noqa: E402
     load_failed_inputs,
     secure_raw_response_directory,
     verify_and_load_evidence,
+    windows_powershell_environment,
     windows_powershell_executable,
 )
 
@@ -486,6 +487,7 @@ def _verify_windows_prepared_acl(
             capture_output=True,
             check=False,
             timeout=30,
+            env=windows_powershell_environment(powershell),
         )
         if completed.returncode != 0:
             raise ValueError("Restricted ACL verification failed.")

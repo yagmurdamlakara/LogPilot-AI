@@ -161,6 +161,21 @@ def windows_powershell_executable() -> str:
     return str(executable)
 
 
+def windows_powershell_environment(executable: str) -> dict[str, str]:
+    """Return the environment for a Windows PowerShell 5.1 child process.
+
+    ``PSModulePath`` is replaced by the in-box module directory next to
+    ``executable``. An inherited value can point at PowerShell 7 modules,
+    which Windows PowerShell 5.1 cannot load (``Get-Acl`` then fails with
+    CouldNotAutoloadMatchingModule), or at any other directory whose modules
+    would run inside the ACL check. Windows PowerShell may still add its
+    default system and user locations; it never sees the inherited ones.
+    """
+    environment = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+    environment["PSModulePath"] = str(Path(executable).parent / "Modules")
+    return environment
+
+
 def secure_raw_response_directory(raw_dir: Path) -> dict[str, Any]:
     """Create a protected raw-response directory and verify its complete DACL tree.
 
@@ -255,6 +270,7 @@ try {
             capture_output=True,
             check=False,
             timeout=60,
+            env=windows_powershell_environment(powershell),
         )
         if completed.returncode != 0:
             raise RuntimeError("Windows ACL operation failed.")

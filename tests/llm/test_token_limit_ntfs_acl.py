@@ -75,14 +75,16 @@ function New-SyntheticRule {{
 }}
 {body}
 """
+    powershell = experiment.windows_powershell_executable()
     completed = subprocess.run(
         [
-            experiment.windows_powershell_executable(), "-NoLogo", "-NoProfile", "-NonInteractive",
+            powershell, "-NoLogo", "-NoProfile", "-NonInteractive",
             "-EncodedCommand", base64.b64encode(script.encode("utf-16le")).decode("ascii"),
         ],
         capture_output=True,
         check=False,
         timeout=120,
+        env=experiment.windows_powershell_environment(powershell),
     )
     assert completed.returncode == 0, completed.stderr.decode("utf-8", errors="replace")
     return completed.stdout.decode("utf-8", errors="replace")
