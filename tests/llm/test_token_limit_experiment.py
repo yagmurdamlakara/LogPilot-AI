@@ -1696,6 +1696,19 @@ def _provenance_records(provenance):
     return [json.loads(path.read_text(encoding="utf-8")) for path in provenance.glob("token_limit_*.json")]
 
 
+def _rejection_reason(excinfo):
+    """Return the internal reason behind a sanitized public API error.
+
+    ``_safe_api_errors`` raises a generic error ``from None``: the reason is
+    hidden from tracebacks but stays on ``__context__``, so a test can prove
+    the rejection happened for the intended reason and not another one.
+    """
+    error = excinfo.value
+    assert error.__cause__ is None and error.__suppress_context__ is True
+    assert error.__context__ is not None
+    return type(error.__context__).__name__, str(error.__context__)
+
+
 def test_finalize_reads_prior_comparison_from_verified_snapshot(tmp_path, monkeypatch, hermetic_prepared_acl):
     restricted, provenance, block_file, output, run_record_path = _complete_run(tmp_path, monkeypatch)
     run_record = json.loads(run_record_path.read_text(encoding="utf-8"))
@@ -1734,8 +1747,10 @@ def test_finalize_without_consumed_run_is_rejected(tmp_path, monkeypatch):
     output.mkdir()
     (output / "experiment_results.json").write_text("[]", encoding="utf-8")
     (output / "experiment_summary.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="Token-limit input or validation failed"):
+    with pytest.raises(ValueError, match="Token-limit input or validation failed") as error:
         experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    # No consumption record exists, so the gate cannot even resolve it.
+    assert _rejection_reason(error) == ("ValueError", "Restricted path validation failed.")
     assert (output / "experiment_results.json").read_text(encoding="utf-8") == "[]"
     records = _provenance_records(provenance)
     assert [(r["operation"], r["status"]) for r in records] == [("finalize", "failed")]
@@ -1749,8 +1764,11 @@ def test_finalize_rejects_unconsumed_package_states(tmp_path, monkeypatch, state
     record["status"] = state
     path.write_text(json.dumps(record), encoding="utf-8")
     before = (output / "experiment_summary.json").read_bytes()
-    with pytest.raises(ValueError, match="Token-limit input or validation failed"):
+    with pytest.raises(ValueError, match="Token-limit input or validation failed") as error:
         experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    assert _rejection_reason(error) == (
+        "ValueError", "Preparation consumption state does not permit this operation.",
+    )
     assert (output / "experiment_summary.json").read_bytes() == before
 
 
@@ -1761,8 +1779,11 @@ def test_finalize_rejects_output_not_recorded_for_the_preparation(tmp_path, monk
     for item in output.iterdir():
         if item.is_file():
             (other / item.name).write_bytes(item.read_bytes())
-    with pytest.raises(RuntimeError, match="Token-limit operation failed"):
+    with pytest.raises(RuntimeError, match="Token-limit operation failed") as error:
         experiment.finalize_existing_outputs(other, block_file, restricted_root=restricted)
+    assert _rejection_reason(error) == (
+        "_OutputProvenanceMismatch", "Output is not the one recorded for this preparation.",
+    )
     failed = [r for r in _provenance_records(provenance) if r["operation"] == "finalize"]
     assert [r["error_category"] for r in failed] == ["output_provenance_mismatch"]
 
@@ -1782,8 +1803,11 @@ def test_finalize_rejects_source_run_provenance_mismatch(tmp_path, monkeypatch, 
         record["operation"] = "finalize"
         record["source_attempt_id"] = "c" * 32
     run_record_path.write_text(json.dumps(record), encoding="utf-8")
-    with pytest.raises(ValueError, match="Token-limit input or validation failed"):
+    with pytest.raises(ValueError, match="Token-limit input or validation failed") as error:
         experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    assert _rejection_reason(error) == (
+        "ValueError", "Source run provenance does not match the verified preparation.",
+    )
 
 
 def test_finalize_rejects_inputs_changed_after_the_run(tmp_path, monkeypatch):
@@ -1796,8 +1820,10 @@ def test_finalize_rejects_inputs_changed_after_the_run(tmp_path, monkeypatch):
             "selected_blocks.csv": hashlib.sha256(b"changed").hexdigest(),
         }) or manifest["prepared_input_sizes_bytes"].update({"selected_blocks.csv": 7}),
     )
-    with pytest.raises(ValueError, match="Token-limit input or validation failed"):
+    with pytest.raises(ValueError, match="Token-limit input or validation failed") as error:
         experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    # The new manifest hash no longer matches the one the CONSUMED claim is bound to.
+    assert _rejection_reason(error) == ("ValueError", "Preparation consumption record is invalid.")
 
 
 @pytest.mark.parametrize("artifact", ["experiment_results.json", "experiment_summary.json", "raw"])
@@ -1812,8 +1838,13 @@ def test_finalize_json_reads_are_size_bounded(tmp_path, monkeypatch, artifact):
         raw_dir = output / "raw_responses"
         raw_dir.mkdir()
         (raw_dir / "oversized.json").write_text(json.dumps({"padding": "x" * 1024}), encoding="utf-8")
-    with pytest.raises(ValueError, match="Token-limit input or validation failed"):
+    before = (output / "experiment_summary.json").read_bytes()
+    with pytest.raises(ValueError, match="Token-limit input or validation failed") as error:
         experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    assert _rejection_reason(error) == (
+        "ValueError", "Restricted JSON artifact is missing, oversized, or malformed.",
+    )
+    assert (output / "experiment_summary.json").read_bytes() == before
 
 
 def test_bounded_reader_never_reads_past_the_limit(tmp_path, monkeypatch):
@@ -1969,3 +2000,129 @@ def test_reserved_internal_names_cannot_be_used_as_output(tmp_path, monkeypatch)
     with pytest.raises(experiment.TokenLimitExperimentError):
         experiment.run_experiment(block_file, restricted / ".token-limit-run-staging-x", restricted_root=restricted)
     assert not _consumption_path(restricted).exists()
+
+
+# Logic-level ACL policy tests. They feed the runner's payload validator the
+# same structure the real PowerShell probe emits, so owner and flag rules are
+# covered on every machine, including accounts that cannot reassign owners.
+_ACL_USER_SID = "S-1-5-21-100-200-300-1001"
+_ACL_TRUSTED_SIDS = (_ACL_USER_SID, experiment.WINDOWS_SYSTEM_SID, experiment.WINDOWS_ADMINISTRATORS_SID)
+_ACL_DIRECTORY_NAMES = ("restricted", "inputs", "provenance")
+
+
+def _acl_rules(directory):
+    return [
+        {
+            "sid": sid, "access_type": "Allow", "rights_mask": experiment.WINDOWS_FULL_CONTROL_MASK,
+            "inherited": not directory,
+            "inheritance_flags": "ContainerInherit, ObjectInherit" if directory else "None",
+            "propagation_flags": "None",
+        }
+        for sid in _ACL_TRUSTED_SIDS
+    ]
+
+
+def _acl_payload(extra=()):
+    names = [
+        *_ACL_DIRECTORY_NAMES, "preparation_record",
+        *(f"input:{name}" for name in sorted((*experiment.PREPARED_INPUT_NAMES, experiment.PREPARATION_MANIFEST_NAME))),
+        *(f"provenance:{name}" for name in extra),
+    ]
+    items = []
+    for name in names:
+        directory = name in _ACL_DIRECTORY_NAMES
+        items.append({
+            "name": name, "kind": "directory" if directory else "file",
+            "owner_sid": _ACL_USER_SID, "dacl_protected": directory, "rules": _acl_rules(directory),
+        })
+    return {
+        "filesystem": "NTFS", "current_user_sid": _ACL_USER_SID,
+        "full_control_mask": experiment.WINDOWS_FULL_CONTROL_MASK, "items": items,
+    }
+
+
+def _acl_item(payload, name):
+    return next(item for item in payload["items"] if item["name"] == name)
+
+
+@pytest.mark.parametrize("owner", _ACL_TRUSTED_SIDS, ids=["current-user", "system", "administrators"])
+def test_acl_policy_accepts_each_trusted_owner(owner):
+    payload = _acl_payload()
+    for item in payload["items"]:
+        item["owner_sid"] = owner
+    experiment._validate_windows_acl_payload(payload)
+
+
+@pytest.mark.parametrize("target", [
+    "restricted", "inputs", "provenance", "preparation_record", "input:HDFS.log",
+    "input:" + experiment.PREPARATION_MANIFEST_NAME, "provenance:consumption.json",
+])
+@pytest.mark.parametrize("owner", [
+    "S-1-5-32-545",                 # BUILTIN\Users
+    "S-1-1-0",                      # Everyone
+    "S-1-5-21-100-200-300-1002",    # another local account in the same domain
+    "S-1-5-11",                     # Authenticated Users
+], ids=["users", "everyone", "other-account", "authenticated-users"])
+def test_acl_policy_rejects_an_untrusted_owner_on_any_target(target, owner):
+    payload = _acl_payload(extra=("consumption.json",))
+    _acl_item(payload, target)["owner_sid"] = owner
+    with pytest.raises(ValueError) as error:
+        experiment._validate_windows_acl_payload(payload, ("consumption.json",))
+    assert str(error.value) == "Restricted ACL owner is not trusted."
+
+
+def test_acl_policy_rejects_a_missing_owner():
+    payload = _acl_payload()
+    _acl_item(payload, "inputs")["owner_sid"] = None
+    with pytest.raises(ValueError, match="owner"):
+        experiment._validate_windows_acl_payload(payload)
+
+
+@pytest.mark.parametrize(("mutate", "reason"), [
+    (lambda p: _acl_item(p, "restricted")["rules"][0].update(propagation_flags="InheritOnly"),
+     "Restricted ACL rights or ACE type is invalid."),
+    (lambda p: _acl_item(p, "provenance")["rules"][1].update(inheritance_flags="ContainerInherit"),
+     "Restricted directory inheritance flags are invalid."),
+    (lambda p: _acl_item(p, "inputs")["rules"][2].update(inherited=True),
+     "Restricted directory inheritance flags are invalid."),
+    (lambda p: _acl_item(p, "input:HDFS.log")["rules"][0].update(inherited=False),
+     "Restricted file inheritance flags are invalid."),
+    (lambda p: _acl_item(p, "input:HDFS.log")["rules"][0].update(access_type="Deny"),
+     "Restricted ACL rights or ACE type is invalid."),
+    (lambda p: _acl_item(p, "restricted")["rules"][0].update(rights_mask=1179817),
+     "Restricted ACL rights or ACE type is invalid."),
+    (lambda p: _acl_item(p, "restricted")["rules"][1].update(sid="S-1-5-32-545"),
+     "Restricted ACL principals are invalid."),
+    (lambda p: p.update(filesystem="FAT32"),
+     "Restricted ACL policy is unavailable or unsupported."),
+    (lambda p: p["items"].pop(),
+     "Restricted ACL path inventory is invalid."),
+    (lambda p: _acl_item(p, "preparation_record").update(dacl_protected=True),
+     "Restricted DACL inheritance policy is invalid."),
+], ids=[
+    "inherit-only", "container-only", "directory-ace-inherited", "file-explicit-ace", "deny-ace",
+    "read-only-rights", "users-replaces-system", "fat32", "missing-target", "protected-file",
+])
+def test_acl_policy_rejects_each_weakening_for_its_own_reason(mutate, reason):
+    payload = _acl_payload()
+    mutate(payload)
+    with pytest.raises(ValueError) as error:
+        experiment._validate_windows_acl_payload(payload)
+    assert str(error.value) == reason
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junction behavior only")
+def test_evaluation_root_rejects_junction(tmp_path):
+    # Junctions need no privilege, so this runs where the symlink variant skips.
+    target = tmp_path / "real-evaluation-root"
+    target.mkdir()
+    junction = tmp_path / "evaluation-root-junction"
+    cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+    result = subprocess.run(f'"{cmd}" /c mklink /J "{junction}" "{target}"', capture_output=True, check=False)
+    if result.returncode != 0 or not junction.exists():
+        pytest.skip("Junction creation is unavailable in this test environment.")
+    try:
+        with pytest.raises(ValueError, match="Evaluation root validation failed"):
+            experiment._resolve_evaluation_root(junction)
+    finally:
+        junction.rmdir()

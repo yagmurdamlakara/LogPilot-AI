@@ -19,6 +19,7 @@ from scripts import run_token_limit_experiment as experiment
 from tests.llm.test_token_limit_experiment import (
     FakeAnalyzer,
     _baseline,
+    _rejection_reason,
     _row,
     _write_test_preparation_package,
 )
@@ -38,7 +39,7 @@ def _ps_literal(value) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _run_powershell(body: str) -> None:
+def _run_powershell(body: str) -> str:
     """Run ``body`` in Windows PowerShell 5.1 with the real preparer helpers loaded."""
     names = ",".join(_ps_literal(name) for name in PREPARER_HELPERS)
     script = f"""
@@ -84,6 +85,7 @@ function New-SyntheticRule {{
         timeout=120,
     )
     assert completed.returncode == 0, completed.stderr.decode("utf-8", errors="replace")
+    return completed.stdout.decode("utf-8", errors="replace")
 
 
 def _write_synthetic_sources(directory: Path) -> Path:
@@ -224,8 +226,10 @@ def test_weakened_consumption_record_acl_blocks_finalize(ntfs_tmp_path, monkeypa
         "{ param($acl) $acl.AddAccessRule((New-SyntheticRule 'S-1-5-32-545')) }"
     )
     before = (output / "experiment_summary.json").read_bytes()
-    with pytest.raises(ValueError, match="Token-limit input or validation failed"):
+    with pytest.raises(ValueError, match="Token-limit input or validation failed") as error:
         experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    kind, reason = _rejection_reason(error)
+    assert kind == "ValueError" and "ACE count" in reason
     assert (output / "experiment_summary.json").read_bytes() == before
 
 
@@ -233,3 +237,30 @@ def test_real_gate_runs_with_a_path_that_lacks_windows_powershell(ntfs_tmp_path,
     restricted = _build_package(ntfs_tmp_path)
     monkeypatch.setenv("PATH", str(ntfs_tmp_path))
     experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
+
+
+@pytest.mark.parametrize("target", ["inputs", "raw_log"])
+def test_real_probe_rejects_an_untrusted_owner_or_skips_without_privilege(ntfs_tmp_path, target):
+    """Real ownership check. Assigning another owner needs SeRestorePrivilege.
+
+    The same owner rule is covered without privilege by the logic-level
+    ``test_acl_policy_rejects_an_untrusted_owner_on_any_target`` tests.
+    """
+    restricted = _build_package(ntfs_tmp_path)
+    path = restricted / "Inputs" if target == "inputs" else restricted / "Inputs" / "HDFS.log"
+    result = _run_powershell(f"""
+try {{
+    $item = Get-Item -LiteralPath {_ps_literal(path)} -Force
+    $acl = $item.GetAccessControl('Owner')
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')))
+    $item.SetAccessControl($acl)
+    'OWNER_SET'
+}} catch {{
+    'OWNER_DENIED'
+}}
+""")
+    if "OWNER_SET" not in result:
+        pytest.skip("This account cannot assign a different owner (SeRestorePrivilege required).")
+    with pytest.raises(ValueError) as error:
+        experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
+    assert str(error.value) == "Restricted ACL owner is not trusted."
