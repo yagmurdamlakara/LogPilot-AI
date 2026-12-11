@@ -94,14 +94,22 @@ RESULTS_JSON_MAX_BYTES = 32 * 1024 * 1024
 SUMMARY_JSON_MAX_BYTES = 1024 * 1024
 RAW_RECORD_MAX_BYTES = 4 * 1024 * 1024
 OUTPUT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-# Every run, finalize and recovery holds this lock for its whole duration.
+# Every run, finalize, recovery and Inputs retirement holds this lock for its
+# whole duration. The preparer holds PREPARATION_LOCK_NAME while it prepares.
 OPERATION_LOCK_NAME = ".token-limit-operation.lock"
+PREPARATION_LOCK_NAME = ".token-limit-input-preparation.lock"
 # Work directories of lock-aware runners. The prefixes differ from the ones
 # used before the operation lock existed, so recovery can tell them apart.
 SNAPSHOT_DIR_PREFIX = ".token-limit-locked-snapshot-"
 RUN_STAGING_PREFIX = ".token-limit-locked-staging-"
+RETIRED_INPUTS_PREFIX = ".token-limit-retired-inputs-"
 LEGACY_DIR_PREFIXES = ((".token-limit-snapshot-", "legacy_snapshot_workspace"), (".token-limit-run-staging-", "legacy_run_staging"))
 RECOVERY_RECORD_PREFIX = "token-limit-recovery-"
+RETIREMENT_RECORD_PREFIX = "token-limit-input-retirement-"
+# Retirement records exist only in lock-aware runners, so they carry the
+# lock-aware schema and an explicit type; they are never read as consumption
+# or run records.
+RETIREMENT_RECORD_TYPE = "token_limit_input_retirement"
 # Consumption and run records written by lock-aware runners. Schema 1 records
 # come from earlier runners, some of which did not hold the operation lock, so
 # the lock cannot prove that their process has ended.
@@ -553,7 +561,7 @@ _WIN32_REPARSE_ATTRIBUTE = 0x00000400
 
 
 @contextmanager
-def _operation_lock(restricted_root: Path) -> Iterator[None]:
+def _operation_lock(restricted_root: Path, lock_name: str = OPERATION_LOCK_NAME) -> Iterator[None]:
     """Hold the restricted-root operation lock for one run, finalize or recovery.
 
     The lock file is opened with no sharing, so any second opener fails with a
@@ -567,7 +575,9 @@ def _operation_lock(restricted_root: Path) -> Iterator[None]:
     if os.name != "nt":
         raise RuntimeError("The token-limit operation lock requires Windows.")
     root = _resolve_under_root(Path(restricted_root), Path(restricted_root).parent, must_exist=True)
-    lock_path = _resolve_under_root(root / OPERATION_LOCK_NAME, root, must_exist=False)
+    if lock_name not in {OPERATION_LOCK_NAME, PREPARATION_LOCK_NAME}:
+        raise ValueError("Operation lock name is invalid.")
+    lock_path = _resolve_under_root(root / lock_name, root, must_exist=False)
     if lock_path.parent != root:
         raise ValueError("Operation lock location is invalid.")
     create_file, close_handle, get_file_info = _win32_file_api()
@@ -1351,17 +1361,22 @@ def _claim_preparation(
         preparation_id=verified.preparation_id,
         manifest_sha256=verified.manifest_sha256,
     )
-    payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
     try:
-        descriptor = os.open(path, flags, 0o600)
+        _write_json_exclusive(path, record)
     except FileExistsError:
         raise _PreparationConsumedError("Preparation package was already claimed or consumed.") from None
+    return path, record
+
+
+def _write_json_exclusive(path: Path, record: Mapping[str, Any]) -> None:
+    """Create ``path`` with ``record``; raise FileExistsError if it already exists."""
+    payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    descriptor = os.open(path, flags, 0o600)
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(payload)
         stream.flush()
         os.fsync(stream.fileno())
-    return path, record
 
 
 def _set_consumption_status(path: Path, record: Mapping[str, Any], status: str) -> dict[str, Any]:
@@ -2421,7 +2436,11 @@ def run_experiment(
     return outcome.summary
 
 
-RECOVERY_DIRECTORY_KINDS = ((SNAPSHOT_DIR_PREFIX, "snapshot_workspace"), (RUN_STAGING_PREFIX, "run_staging"))
+RECOVERY_DIRECTORY_KINDS = (
+    (SNAPSHOT_DIR_PREFIX, "snapshot_workspace"),
+    (RUN_STAGING_PREFIX, "run_staging"),
+    (RETIRED_INPUTS_PREFIX, "retired_inputs"),
+)
 
 
 def _is_reparse_or_link(metadata: os.stat_result) -> bool:
@@ -2661,6 +2680,172 @@ def recover_interrupted_operations(restricted_root: Path | None = None) -> dict[
     return _recover_interrupted(restricted_root, apply=True)
 
 
+
+def _verify_ready_record(provenance: Path, preparation_id: str, manifest_sha256: str) -> None:
+    """The package's READY record must exist and name exactly this manifest."""
+    path = provenance / f"{PREPARATION_RECORD_PREFIX}{preparation_id}{PREPARATION_RECORD_SUFFIX}"
+    if not os.path.lexists(path) or _is_reparse_or_link(path.lstat()):
+        raise ValueError("Preparation provenance is absent, invalid, or mismatched.")
+    record = _read_preparation_json(path, PROVENANCE_RECORD_MAX_BYTES)
+    if (
+        set(record) != PREPARATION_RECORD_FIELDS
+        or record.get("preparation_id") != preparation_id
+        or type(record.get("schema_version")) is not int or record.get("schema_version") != 1
+        or record.get("status") != "READY"
+        or record.get("manifest_sha256") != manifest_sha256
+        or not _validate_utc_timestamp(record.get("generated_at_utc"))
+    ):
+        raise ValueError("Preparation provenance is absent, invalid, or mismatched.")
+
+
+def _package_consumption_state(provenance: Path, preparation_id: str, manifest_sha256: str) -> str | None:
+    """Return CLAIMED, CONSUMED, FAILED or LEGACY_CLAIMED; None if never claimed.
+
+    The record must name the same manifest as the package in Inputs; any
+    mismatch, malformed record or link raises ValueError.
+    """
+    path = provenance / _consumption_record_name(preparation_id)
+    if not os.path.lexists(path):
+        return None
+    if _is_reparse_or_link(path.lstat()):
+        raise ValueError("Preparation consumption record is not a regular file.")
+    raw = _read_preparation_json(path, PROVENANCE_RECORD_MAX_BYTES)
+    if raw.get("schema_version") == LEGACY_RECORD_SCHEMA and type(raw.get("schema_version")) is int:
+        status = raw.get("status")
+        if (
+            set(raw) != CONSUMPTION_RECORD_FIELDS or status not in CONSUMPTION_STATUSES
+            or raw.get("preparation_id") != preparation_id
+            or raw.get("manifest_sha256") != manifest_sha256
+        ):
+            raise ValueError("Preparation consumption record is invalid.")
+        return "LEGACY_CLAIMED" if status == "CLAIMED" else status
+    record = _validate_consumption_record(
+        raw, preparation_id=preparation_id, manifest_sha256=manifest_sha256,
+    )
+    return record["status"]
+
+
+def _retire_inputs_locked(root: Path, provenance: Path, *, include_unused: bool) -> dict[str, Any]:
+    inputs = root / "Inputs"
+    try:
+        metadata = inputs.lstat()
+    except FileNotFoundError:
+        return {"status": "no_inputs"}
+    except OSError:
+        return {"status": "requires_manual_review", "reason": "inputs_unreadable"}
+    if _is_reparse_or_link(metadata) or not stat.S_ISDIR(metadata.st_mode) or not _tree_is_plain(inputs):
+        return {"status": "requires_manual_review", "reason": "inputs_not_plain_directory"}
+    try:
+        manifest_path = inputs / PREPARATION_MANIFEST_NAME
+        preparation_id = _read_preparation_json(manifest_path).get("preparation_id")
+        if not isinstance(preparation_id, str) or not HEX32.fullmatch(preparation_id):
+            raise ValueError
+        manifest_hash = _sha256_file(manifest_path)
+    except (OSError, ValueError):
+        return {"status": "requires_manual_review", "reason": "inputs_unidentified"}
+    result: dict[str, Any] = {"preparation_id": preparation_id}
+    # Provenance must describe exactly this package before anything is removed.
+    try:
+        _verify_ready_record(provenance, preparation_id, manifest_hash)
+    except (OSError, ValueError):
+        return {**result, "status": "requires_manual_review", "reason": "preparation_record_mismatch"}
+    try:
+        state = _package_consumption_state(provenance, preparation_id, manifest_hash)
+    except (OSError, ValueError):
+        return {**result, "status": "requires_manual_review", "reason": "consumption_record_invalid"}
+    if state == "CLAIMED":
+        return {**result, "status": "refused", "reason": "package_claimed_run_recovery_first"}
+    if state == "LEGACY_CLAIMED":
+        return {**result, "status": "requires_manual_review", "reason": "legacy_claim"}
+    if state is None:
+        if not include_unused:
+            return {**result, "status": "refused", "reason": "package_unused"}
+        # Spend the unused package before removing it, so it can never run,
+        # even if its Inputs were restored from a backup.
+        now = _utc_now()
+        try:
+            _write_json_exclusive(
+                provenance / _consumption_record_name(preparation_id),
+                _validate_consumption_record(
+                    {
+                        "schema_version": LOCKED_RECORD_SCHEMA, "preparation_id": preparation_id,
+                        "manifest_sha256": manifest_hash, "attempt_id": uuid.uuid4().hex,
+                        "output_name": "retired-unused-inputs", "status": "FAILED",
+                        "claimed_at_utc": now, "updated_at_utc": now,
+                    },
+                    preparation_id=preparation_id, manifest_sha256=manifest_hash,
+                ),
+            )
+        except FileExistsError:
+            return {**result, "status": "refused", "reason": "package_state_changed"}
+        except (OSError, ValueError):
+            return {**result, "status": "requires_manual_review", "reason": "unused_package_not_spent"}
+        state = "UNUSED_SPENT"
+    result["package_state"] = state
+    retired = root / f"{RETIRED_INPUTS_PREFIX}{preparation_id}"
+    if os.path.lexists(retired):
+        return {**result, "status": "requires_manual_review", "reason": "retired_name_in_use"}
+    try:
+        os.rename(inputs, retired)
+    except OSError:
+        return {**result, "status": "requires_manual_review", "reason": "inputs_rename_failed"}
+    try:
+        _remove_abandoned_tree(retired)
+        removed = True
+    except OSError:
+        _write_invalid_marker(retired, "INVALID_STAGING")
+        removed = False
+    result.update(
+        status="retired" if removed else "requires_manual_review",
+        inputs_removed=removed,
+        retired_directory=None if removed else retired.name,
+    )
+    record = {
+        "record_type": RETIREMENT_RECORD_TYPE,
+        "schema_version": LOCKED_RECORD_SCHEMA,
+        "preparation_id": preparation_id,
+        "manifest_sha256": manifest_hash,
+        "package_state": state,
+        "generated_at_utc": _utc_now(),
+        "inputs_removed": removed,
+    }
+    try:
+        _write_json_exclusive(
+            provenance / f"{RETIREMENT_RECORD_PREFIX}{preparation_id}-{uuid.uuid4().hex}.json", record,
+        )
+    except OSError:
+        result.update(status="requires_manual_review", record_write_failed=True)
+    return result
+
+
+@_safe_api_errors
+def retire_inputs(restricted_root: Path | None = None, *, include_unused: bool = False) -> dict[str, Any]:
+    """Remove a finished package's Inputs so that a new Prepare can publish.
+
+    Runs only while holding both the operation lock (no run, finalize or
+    recovery is active) and the preparer's lock (no Prepare is active). The
+    package must be CONSUMED or FAILED. A CLAIMED package is refused until
+    ``--recover-interrupted`` has retired the claim, and a claim from a runner
+    that may not have held the operation lock is left for manual review. An unused READY
+    package is removed only with ``include_unused``, and it is first recorded
+    as FAILED so that it can never run. Nothing under Provenance or any
+    published output is removed.
+    """
+    selected_root = _selected_restricted_root(restricted_root)
+    root = _resolve_under_root(selected_root, selected_root.parent, must_exist=True)
+    provenance = _resolve_under_root(root / "Provenance", root, must_exist=True)
+    locks = ExitStack()
+    try:
+        try:
+            locks.enter_context(_operation_lock(root))
+            locks.enter_context(_operation_lock(root, PREPARATION_LOCK_NAME))
+        except _OperationBusyError:
+            return {"status": "active_operation"}
+        return _retire_inputs_locked(root, provenance, include_unused=include_unused)
+    finally:
+        locks.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2691,10 +2876,20 @@ def main(argv: list[str] | None = None) -> int:
         "--recover-interrupted", action="store_true",
         help="Retire work left by an ended run or finalize. Refused while any operation is active.",
     )
+    recovery.add_argument(
+        "--retire-inputs", action="store_true",
+        help="Remove a CONSUMED or FAILED package's Inputs so a new Prepare can run.",
+    )
+    parser.add_argument(
+        "--include-unused", action="store_true",
+        help="With --retire-inputs: also retire a never-used READY package (it is recorded as FAILED first).",
+    )
     args = parser.parse_args(argv)
-    recovery_mode = args.inspect_interrupted or args.recover_interrupted
+    recovery_mode = args.inspect_interrupted or args.recover_interrupted or args.retire_inputs
     if recovery_mode and (args.block_id_file is not None or args.output is not None or args.store_raw_responses):
         parser.error("recovery options cannot be combined with run options")
+    if args.include_unused and not args.retire_inputs:
+        parser.error("--include-unused requires --retire-inputs")
     if not recovery_mode and args.block_id_file is None:
         parser.error("--block-id-file is required for a run")
     try:
@@ -2705,6 +2900,21 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if args.retire_inputs:
+        try:
+            report = retire_inputs(evaluation_root / "Restricted", include_unused=args.include_unused)
+        except Exception as exc:
+            print(f"Token-limit Inputs retirement stopped: {type(exc).__name__}; details omitted.", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        if report["status"] == "active_operation":
+            print("Token-limit Inputs retirement refused: operation_in_progress; nothing was changed.", file=sys.stderr)
+            return 3
+        if report["status"] not in {"retired", "no_inputs"}:
+            print(f"Token-limit Inputs retirement not completed: {report.get('reason', report['status'])}.", file=sys.stderr)
+            return 4
+        return 0
 
     if recovery_mode:
         operation = recover_interrupted_operations if args.recover_interrupted else inspect_interrupted_operations

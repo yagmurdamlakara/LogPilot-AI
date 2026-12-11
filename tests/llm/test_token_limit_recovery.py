@@ -9,6 +9,7 @@ consumption is never weakened. All data is synthetic; no Ollama call is made.
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -436,4 +437,242 @@ def test_legacy_claim_and_running_record_are_reported_not_rewritten(tmp_path):
 def test_finished_legacy_records_need_no_review(tmp_path):
     _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
     _legacy_records(restricted, status="CONSUMED", run_status="complete")
+    assert experiment.inspect_interrupted_operations(restricted)["status"] == "clean"
+
+
+# --- retiring Inputs before a new Prepare --------------------------------
+
+def _finished_run(tmp_path, analyzer_calls):
+    _evaluation, restricted, _inputs, provenance, block_file = _prepare_cli_inputs(tmp_path)
+    output = restricted / "finished-run"
+    experiment.run_experiment(block_file, output, restricted_root=restricted)
+    return restricted, provenance, block_file, output
+
+
+def _retirement_records(provenance):
+    return [json.loads(p.read_text(encoding="utf-8")) for p in provenance.glob(experiment.RETIREMENT_RECORD_PREFIX + "*")]
+
+
+def test_consumed_package_inputs_are_retired_and_everything_else_kept(tmp_path, analyzer_calls):
+    restricted, provenance, _block_file, output = _finished_run(tmp_path, analyzer_calls)
+    provenance_before = sorted(p.name for p in provenance.iterdir())
+    report = experiment.retire_inputs(restricted)
+    assert report == {
+        "preparation_id": "a" * 32, "package_state": "CONSUMED", "status": "retired",
+        "inputs_removed": True, "retired_directory": None,
+    }
+    assert not (restricted / "Inputs").exists()                       # a new Prepare can publish
+    assert not list(restricted.glob(experiment.RETIRED_INPUTS_PREFIX + "*"))
+    assert (output / "experiment_summary.json").is_file()            # outputs are kept
+    after = sorted(p.name for p in provenance.iterdir())
+    assert [n for n in after if n not in provenance_before] == [
+        n for n in after if n.startswith(experiment.RETIREMENT_RECORD_PREFIX)
+    ]
+    assert set(provenance_before) <= set(after)                      # nothing under Provenance removed
+    assert [(r["package_state"], r["inputs_removed"]) for r in _retirement_records(provenance)] == [("CONSUMED", True)]
+    assert experiment.retire_inputs(restricted) == {"status": "no_inputs"}
+
+
+def test_failed_package_inputs_can_be_retired(tmp_path, monkeypatch):
+    _evaluation, restricted, _inputs, _provenance, block_file = _prepare_cli_inputs(tmp_path)
+    monkeypatch.setattr(experiment, "_create_analyzer", lambda d, r: (_ for _ in ()).throw(RuntimeError("model down")))
+    with pytest.raises(experiment.TokenLimitExperimentError):
+        experiment.run_experiment(block_file, restricted / "failed-run", restricted_root=restricted)
+    assert experiment.retire_inputs(restricted)["package_state"] == "FAILED"
+    assert not (restricted / "Inputs").exists()
+
+
+@pytest.mark.parametrize("lock_name", ["operation", "preparation"])
+def test_retirement_is_refused_while_a_run_or_prepare_is_active(tmp_path, analyzer_calls, lock_name):
+    restricted, _provenance, _block_file, _output = _finished_run(tmp_path, analyzer_calls)
+    name = experiment.OPERATION_LOCK_NAME if lock_name == "operation" else experiment.PREPARATION_LOCK_NAME
+    with experiment._operation_lock(restricted, name):
+        assert experiment.retire_inputs(restricted) == {"status": "active_operation"}
+    assert (restricted / "Inputs" / "block_ids.txt").is_file()
+
+
+def test_claimed_package_is_refused_until_recovery_has_run(tmp_path, analyzer_calls):
+    _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
+    child = _start_child(tmp_path, restricted, "crash")
+    child.wait(timeout=60)
+    report = experiment.retire_inputs(restricted)
+    assert report["status"] == "refused" and report["reason"] == "package_claimed_run_recovery_first"
+    assert (restricted / "Inputs" / "block_ids.txt").is_file()
+    experiment.recover_interrupted_operations(restricted)
+    assert experiment.retire_inputs(restricted)["package_state"] == "FAILED"
+
+
+def test_unused_package_needs_explicit_consent_and_is_spent_first(tmp_path, analyzer_calls):
+    _evaluation, restricted, inputs, _provenance, block_file = _prepare_cli_inputs(tmp_path)
+    backup = tmp_path / "inputs-backup"
+    shutil.copytree(inputs, backup)
+    report = experiment.retire_inputs(restricted)
+    assert report["status"] == "refused" and report["reason"] == "package_unused"
+    assert (inputs / "block_ids.txt").is_file() and not _consumption_path(restricted).exists()
+
+    report = experiment.retire_inputs(restricted, include_unused=True)
+    assert report["status"] == "retired" and report["package_state"] == "UNUSED_SPENT"
+    assert json.loads(_consumption_path(restricted).read_text(encoding="utf-8"))["status"] == "FAILED"
+    # Restoring the Inputs from a backup does not make the package runnable again.
+    shutil.copytree(backup, inputs)
+    _assert_replay_rejected(restricted, analyzer_calls)
+
+
+def test_legacy_claim_blocks_retirement_for_manual_review(tmp_path):
+    _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
+    _legacy_records(restricted)
+    report = experiment.retire_inputs(restricted, include_unused=True)
+    assert report["status"] == "requires_manual_review" and report["reason"] == "legacy_claim"
+    assert (restricted / "Inputs" / "block_ids.txt").is_file()
+
+
+def test_invalid_consumption_record_blocks_retirement(tmp_path):
+    _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
+    _consumption_path(restricted).write_text("not json", encoding="utf-8")
+    report = experiment.retire_inputs(restricted, include_unused=True)
+    assert report["status"] == "requires_manual_review" and report["reason"] == "consumption_record_invalid"
+    assert (restricted / "Inputs" / "block_ids.txt").is_file()
+
+
+def test_inputs_containing_a_junction_are_not_retired(tmp_path, analyzer_calls):
+    restricted, *_ = _finished_run(tmp_path, analyzer_calls)
+    outside = tmp_path / "outside-precious"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("must survive", encoding="utf-8")
+    link = restricted / "Inputs" / "escape"
+    _make_junction(link, outside)
+    try:
+        report = experiment.retire_inputs(restricted)
+        assert report == {"status": "requires_manual_review", "reason": "inputs_not_plain_directory"}
+        assert (outside / "keep.txt").is_file() and (restricted / "Inputs" / "block_ids.txt").is_file()
+    finally:
+        os.rmdir(link)
+
+
+def test_removal_failure_leaves_a_marked_directory_that_recovery_finishes(tmp_path, analyzer_calls, monkeypatch):
+    restricted, provenance, *_ = _finished_run(tmp_path, analyzer_calls)
+    real_remove = experiment._remove_abandoned_tree
+    monkeypatch.setattr(experiment, "_remove_abandoned_tree", lambda _p: (_ for _ in ()).throw(PermissionError("busy")))
+    report = experiment.retire_inputs(restricted)
+    retired = restricted / f"{experiment.RETIRED_INPUTS_PREFIX}{'a' * 32}"
+    assert report["status"] == "requires_manual_review" and report["inputs_removed"] is False
+    assert report["retired_directory"] == retired.name
+    assert not (restricted / "Inputs").exists() and (retired / "INVALID_STAGING").is_file()
+    assert [r["inputs_removed"] for r in _retirement_records(provenance)] == [False]
+    monkeypatch.setattr(experiment, "_remove_abandoned_tree", real_remove)
+    recovered = experiment.recover_interrupted_operations(restricted)
+    assert [(i["kind"], i["outcome"]) for i in recovered["items"]] == [("retired_inputs", "removed")]
+    assert not retired.exists()
+
+
+def test_cli_retire_inputs_exit_codes(tmp_path, analyzer_calls, capsys):
+    restricted, *_ = _finished_run(tmp_path, analyzer_calls)
+    args = ["--evaluation-root", str(restricted.parent)]
+    with experiment._operation_lock(restricted):
+        assert experiment.main([*args, "--retire-inputs"]) == 3
+    assert experiment.main([*args, "--retire-inputs"]) == 0
+    assert experiment.main([*args, "--retire-inputs"]) == 0          # no_inputs
+    with pytest.raises(SystemExit) as error:
+        experiment.main([*args, "--include-unused"])
+    assert error.value.code == 2
+    capsys.readouterr()
+
+
+# --- retirement requires provenance that names exactly this package -----
+
+def _ready_record_path(restricted):
+    return restricted / "Provenance" / f"{experiment.PREPARATION_RECORD_PREFIX}{'a' * 32}{experiment.PREPARATION_RECORD_SUFFIX}"
+
+
+def _rewrite_json(path, change):
+    record = json.loads(path.read_text(encoding="utf-8"))
+    change(record)
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _assert_nothing_retired(restricted, report, reason):
+    assert report["status"] == "requires_manual_review" and report["reason"] == reason
+    assert (restricted / "Inputs" / "block_ids.txt").is_file()
+    assert not list(restricted.glob(experiment.RETIRED_INPUTS_PREFIX + "*"))
+    assert not list((restricted / "Provenance").glob(experiment.RETIREMENT_RECORD_PREFIX + "*"))
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(manifest_sha256="0" * 64),
+    lambda r: r.update(status="CONSUMED"),
+    lambda r: r.update(preparation_id="b" * 32),
+    lambda r: r.update(schema_version=2),
+    lambda r: r.pop("generated_at_utc"),
+    lambda r: r.update(extra=1),
+], ids=["hash-mismatch", "not-ready", "other-package", "wrong-schema", "missing-field", "extra-field"])
+def test_mismatched_ready_record_blocks_retirement(tmp_path, analyzer_calls, change):
+    restricted, *_ = _finished_run(tmp_path, analyzer_calls)
+    _rewrite_json(_ready_record_path(restricted), change)
+    _assert_nothing_retired(restricted, experiment.retire_inputs(restricted), "preparation_record_mismatch")
+
+
+def test_missing_ready_record_blocks_retirement(tmp_path, analyzer_calls):
+    restricted, *_ = _finished_run(tmp_path, analyzer_calls)
+    _ready_record_path(restricted).unlink()
+    _assert_nothing_retired(
+        restricted, experiment.retire_inputs(restricted, include_unused=True), "preparation_record_mismatch",
+    )
+
+
+def test_unreadable_ready_record_blocks_retirement(tmp_path, analyzer_calls):
+    restricted, *_ = _finished_run(tmp_path, analyzer_calls)
+    _ready_record_path(restricted).write_text("{not json", encoding="utf-8")
+    _assert_nothing_retired(restricted, experiment.retire_inputs(restricted), "preparation_record_mismatch")
+
+
+def test_inputs_manifest_changed_after_run_blocks_retirement(tmp_path, analyzer_calls):
+    # The Inputs manifest no longer matches what the package recorded.
+    restricted, *_ = _finished_run(tmp_path, analyzer_calls)
+    manifest = restricted / "Inputs" / experiment.PREPARATION_MANIFEST_NAME
+    manifest.write_bytes(manifest.read_bytes() + b" ")
+    _assert_nothing_retired(restricted, experiment.retire_inputs(restricted), "preparation_record_mismatch")
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(manifest_sha256="0" * 64),
+    lambda r: r.update(preparation_id="b" * 32),
+    lambda r: r.update(status="READY"),
+    lambda r: r.update(schema_version=3),
+    lambda r: r.pop("attempt_id"),
+], ids=["hash-mismatch", "other-package", "invalid-status", "unknown-schema", "missing-field"])
+def test_mismatched_consumption_record_blocks_retirement(tmp_path, analyzer_calls, change):
+    restricted, *_ = _finished_run(tmp_path, analyzer_calls)
+    _rewrite_json(_consumption_path(restricted), change)
+    _assert_nothing_retired(
+        restricted, experiment.retire_inputs(restricted, include_unused=True), "consumption_record_invalid",
+    )
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(manifest_sha256="0" * 64),
+    lambda r: r.pop("attempt_id"),
+], ids=["hash-mismatch", "missing-field"])
+def test_mismatched_legacy_consumption_record_blocks_retirement(tmp_path, change):
+    _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
+    consumption, _run = _legacy_records(restricted, status="CONSUMED", run_status="complete")
+    _rewrite_json(consumption, change)
+    _assert_nothing_retired(restricted, experiment.retire_inputs(restricted), "consumption_record_invalid")
+
+
+def test_finished_legacy_package_can_be_retired(tmp_path):
+    _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
+    _legacy_records(restricted, status="CONSUMED", run_status="complete")
+    assert experiment.retire_inputs(restricted)["package_state"] == "CONSUMED"
+    assert not (restricted / "Inputs").exists()
+
+
+def test_retirement_record_is_typed_and_lock_aware(tmp_path, analyzer_calls):
+    restricted, provenance, *_ = _finished_run(tmp_path, analyzer_calls)
+    manifest_hash = _inputs_manifest_hash(restricted)
+    experiment.retire_inputs(restricted)
+    [record] = _retirement_records(provenance)
+    assert record["record_type"] == experiment.RETIREMENT_RECORD_TYPE
+    assert record["schema_version"] == experiment.LOCKED_RECORD_SCHEMA
+    assert record["manifest_sha256"] == manifest_hash
+    # Recovery never reads it as a consumption or run record.
     assert experiment.inspect_interrupted_operations(restricted)["status"] == "clean"

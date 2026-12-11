@@ -302,3 +302,25 @@ def test_real_acl_gate_rejects_changed_code_before_claim(ntfs_tmp_path, monkeypa
         )
     assert error.value.category == "input_or_validation_failure"
     assert not (restricted / "Provenance" / f"{experiment.CONSUMPTION_RECORD_PREFIX}{PREPARATION_ID}.json").exists()
+
+
+def test_real_acl_inputs_retirement_allows_a_new_publish(ntfs_tmp_path, monkeypatch):
+    """Run, retire Inputs under real DACLs, then publish a new package with the preparer's helpers."""
+    restricted = _build_package(ntfs_tmp_path)
+    _install_synthetic_run(monkeypatch)
+    experiment.run_experiment(
+        restricted / "Inputs" / "block_ids.txt", restricted / "ntfs-run", restricted_root=restricted,
+    )
+    report = experiment.retire_inputs(restricted)
+    assert report["status"] == "retired" and report["package_state"] == "CONSUMED"
+    assert not (restricted / "Inputs").exists()
+    stage = restricted / ".token-limit-prep-staging-44444444444444444444444444444444"
+    _run_powershell(f"New-RestrictedDirectory -Path {_ps_literal(stage)}")
+    _write_synthetic_sources(stage)
+    _run_powershell(
+        f"Publish-PreparedInputs -StageDirectory {_ps_literal(stage)} "
+        f"-InputsDirectory {_ps_literal(restricted / 'Inputs')}"
+    )
+    _write_test_preparation_package(restricted, restricted / "Inputs" / "block_ids.txt")
+    # The newly published Inputs carries the exact policy the runner's real probe requires.
+    experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
