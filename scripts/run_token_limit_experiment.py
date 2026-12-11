@@ -96,9 +96,17 @@ RAW_RECORD_MAX_BYTES = 4 * 1024 * 1024
 OUTPUT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # Every run, finalize and recovery holds this lock for its whole duration.
 OPERATION_LOCK_NAME = ".token-limit-operation.lock"
-SNAPSHOT_DIR_PREFIX = ".token-limit-snapshot-"
-RUN_STAGING_PREFIX = ".token-limit-run-staging-"
+# Work directories of lock-aware runners. The prefixes differ from the ones
+# used before the operation lock existed, so recovery can tell them apart.
+SNAPSHOT_DIR_PREFIX = ".token-limit-locked-snapshot-"
+RUN_STAGING_PREFIX = ".token-limit-locked-staging-"
+LEGACY_DIR_PREFIXES = ((".token-limit-snapshot-", "legacy_snapshot_workspace"), (".token-limit-run-staging-", "legacy_run_staging"))
 RECOVERY_RECORD_PREFIX = "token-limit-recovery-"
+# Consumption and run records written by lock-aware runners. Schema 1 records
+# come from earlier runners, some of which did not hold the operation lock, so
+# the lock cannot prove that their process has ended.
+LOCKED_RECORD_SCHEMA = 2
+LEGACY_RECORD_SCHEMA = 1
 # Project files on the token-limit code path: the preparer, the runner, and
 # every project module the runner imports, directly or lazily. Prepare records
 # their hashes; the gate refuses to run unless the code about to run matches.
@@ -1203,7 +1211,7 @@ def _validate_consumption_record(
     if not isinstance(record, dict) or set(record) != CONSUMPTION_RECORD_FIELDS:
         raise ValueError("Preparation consumption record is invalid.")
     if (
-        type(record["schema_version"]) is not int or record["schema_version"] != 1
+        type(record["schema_version"]) is not int or record["schema_version"] != LOCKED_RECORD_SCHEMA
         or record["preparation_id"] != preparation_id
         or record["manifest_sha256"] != manifest_sha256
         or not isinstance(record["attempt_id"], str) or not HEX32.fullmatch(record["attempt_id"])
@@ -1230,7 +1238,7 @@ def _validate_source_run_record(
     if (
         not isinstance(record, dict)
         or set(record) != PROVENANCE_RECORD_ALLOWED_FIELDS
-        or type(record.get("schema_version")) is not int or record["schema_version"] != 1
+        or type(record.get("schema_version")) is not int or record["schema_version"] != LOCKED_RECORD_SCHEMA
         or record.get("attempt_id") != consumption["attempt_id"]
         or record.get("operation") != "run"
         or record.get("source_attempt_id") is not None
@@ -1331,7 +1339,7 @@ def _claim_preparation(
     now = _utc_now()
     record = _validate_consumption_record(
         {
-            "schema_version": 1,
+            "schema_version": LOCKED_RECORD_SCHEMA,
             "preparation_id": verified.preparation_id,
             "manifest_sha256": verified.manifest_sha256,
             "attempt_id": attempt_id,
@@ -1534,7 +1542,7 @@ def _build_provenance_record(
     source_attempt_id: str | None = None,
 ) -> dict[str, Any]:
     return {
-        "schema_version": 1,
+        "schema_version": LOCKED_RECORD_SCHEMA,
         "attempt_id": attempt_id,
         "operation": operation,
         "source_attempt_id": source_attempt_id,
@@ -1599,7 +1607,7 @@ def _write_provenance_record(
     provenance_dir = allowed_root / "Provenance" if provenance_dir is None else provenance_dir
     if set(record) != PROVENANCE_RECORD_ALLOWED_FIELDS or record.get("status") not in {"running", "complete", "failed"}:
         raise ValueError("Provenance record does not match the restricted allowlist.")
-    if type(record.get("schema_version")) is not int or record["schema_version"] != 1:
+    if type(record.get("schema_version")) is not int or record["schema_version"] != LOCKED_RECORD_SCHEMA:
         raise ValueError("Provenance schema version is invalid.")
     if not isinstance(record.get("attempt_id"), str) or not HEX32.fullmatch(record["attempt_id"]):
         raise ValueError("Provenance attempt identifier is invalid.")
@@ -2457,6 +2465,13 @@ def _recover_abandoned_directories(root: Path, *, apply: bool) -> list[dict[str,
     with os.scandir(root) as entries:
         candidates = sorted(entries, key=lambda entry: entry.name)
     for entry in candidates:
+        legacy = next((kind for prefix, kind in LEGACY_DIR_PREFIXES if entry.name.startswith(prefix)), None)
+        if legacy is not None:
+            # Written by an earlier runner that may not have held the operation
+            # lock: the lock cannot prove that its owner has ended, so it is never
+            # removed here.
+            items.append(_recovery_item(legacy, entry.name, "manual_review_required"))
+            continue
         kind = next((kind for prefix, kind in RECOVERY_DIRECTORY_KINDS if entry.name.startswith(prefix)), None)
         if kind is None:
             continue
@@ -2491,6 +2506,12 @@ def _recover_claimed_preparations(root: Path, provenance: Path, *, apply: bool) 
             if _is_reparse_or_link(path.lstat()) or not HEX32.fullmatch(preparation_id):
                 raise ValueError
             raw = _read_preparation_json(path, PROVENANCE_RECORD_MAX_BYTES)
+            if raw.get("schema_version") == LEGACY_RECORD_SCHEMA and type(raw.get("schema_version")) is int:
+                # A claim from an earlier runner (possibly without the lock) may still be
+                # live; it already blocks replay, so it is only reported.
+                if raw.get("status") == "CLAIMED":
+                    items.append(_recovery_item("legacy_consumption_record", path.name, "manual_review_required"))
+                continue
             manifest_hash = raw.get("manifest_sha256")
             if not isinstance(manifest_hash, str) or not HEX64.fullmatch(manifest_hash):
                 raise ValueError
@@ -2541,6 +2562,11 @@ def _recover_running_provenance(root: Path, provenance: Path, *, apply: bool) ->
             items.append(_recovery_item("operation_record", path.name, "manual_review_required"))
             continue
         if record.get("status") != "running":
+            continue
+        if record.get("schema_version") != LOCKED_RECORD_SCHEMA or type(record.get("schema_version")) is not int:
+            # A running record from an earlier runner (possibly without the lock) is
+            # never rewritten: its process may still be alive.
+            items.append(_recovery_item("legacy_operation_record", path.name, "manual_review_required"))
             continue
         if record.get("attempt_id") != attempt_id:
             items.append(_recovery_item("operation_record", path.name, "manual_review_required"))

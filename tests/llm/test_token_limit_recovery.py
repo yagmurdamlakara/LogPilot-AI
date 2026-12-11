@@ -6,6 +6,7 @@ crash, that recovery refuses to touch a live run, and that single-use
 consumption is never weakened. All data is synthetic; no Ollama call is made.
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -177,7 +178,7 @@ def test_run_is_refused_while_another_operation_holds_the_lock(tmp_path, analyze
     assert error.value.category == "operation_in_progress"
     assert analyzer_calls == []
     assert not _consumption_path(restricted).exists()      # the package is still unclaimed
-    assert list(restricted.glob(".token-limit-snapshot-*")) == []
+    assert list(restricted.glob(experiment.SNAPSHOT_DIR_PREFIX + "*")) == []
     # The package is still usable once the other operation has finished.
     experiment.run_experiment(block_file, restricted / "later-run", restricted_root=restricted)
     assert json.loads(_consumption_path(restricted).read_text(encoding="utf-8"))["status"] == "CONSUMED"
@@ -382,3 +383,57 @@ def test_cli_rejects_mixed_or_missing_options(tmp_path, extra):
     with pytest.raises(SystemExit) as error:
         experiment.main(["--evaluation-root", str(evaluation), *extra])
     assert error.value.code == 2
+
+
+# --- leftovers of runners without the operation lock ---------------------
+
+def test_legacy_work_directories_are_never_removed(tmp_path):
+    _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
+    legacy_snapshot = restricted / ".token-limit-snapshot-abc123"
+    legacy_staging = restricted / f".token-limit-run-staging-{'f' * 32}"
+    for directory in (legacy_snapshot, legacy_staging):
+        directory.mkdir()
+        (directory / "data.snapshot").write_text("synthetic", encoding="utf-8")
+    for operation in (experiment.inspect_interrupted_operations, experiment.recover_interrupted_operations):
+        report = operation(restricted)
+        assert report["status"] == "requires_manual_review"
+        assert sorted((i["kind"], i["outcome"]) for i in report["items"]) == [
+            ("legacy_run_staging", "manual_review_required"),
+            ("legacy_snapshot_workspace", "manual_review_required"),
+        ]
+    assert (legacy_snapshot / "data.snapshot").is_file() and (legacy_staging / "data.snapshot").is_file()
+
+
+def _inputs_manifest_hash(restricted):
+    return hashlib.sha256((restricted / "Inputs" / experiment.PREPARATION_MANIFEST_NAME).read_bytes()).hexdigest()
+
+
+def _legacy_records(restricted, status="CLAIMED", run_status="running"):
+    consumption = _consumption_path(restricted)
+    consumption.write_text(json.dumps({
+        "schema_version": 1, "preparation_id": "a" * 32, "manifest_sha256": _inputs_manifest_hash(restricted),
+        "attempt_id": "c" * 32, "output_name": "legacy-run", "status": status,
+        "claimed_at_utc": "2026-12-01T00:00:00+00:00", "updated_at_utc": "2026-12-01T00:00:00+00:00",
+    }), encoding="utf-8")
+    run = restricted / "Provenance" / f"token_limit_{'c' * 32}.json"
+    run.write_text(json.dumps({"schema_version": 1, "attempt_id": "c" * 32, "status": run_status}), encoding="utf-8")
+    return consumption, run
+
+
+def test_legacy_claim_and_running_record_are_reported_not_rewritten(tmp_path):
+    _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
+    consumption, run = _legacy_records(restricted)
+    before = (consumption.read_bytes(), run.read_bytes())
+    report = experiment.recover_interrupted_operations(restricted)
+    assert report["status"] == "requires_manual_review"
+    assert sorted((i["kind"], i["outcome"]) for i in report["items"]) == [
+        ("legacy_consumption_record", "manual_review_required"),
+        ("legacy_operation_record", "manual_review_required"),
+    ]
+    assert (consumption.read_bytes(), run.read_bytes()) == before
+
+
+def test_finished_legacy_records_need_no_review(tmp_path):
+    _evaluation, restricted, *_ = _prepare_cli_inputs(tmp_path)
+    _legacy_records(restricted, status="CONSUMED", run_status="complete")
+    assert experiment.inspect_interrupted_operations(restricted)["status"] == "clean"

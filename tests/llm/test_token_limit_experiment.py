@@ -662,7 +662,7 @@ def test_snapshot_hash_matches_consumed_bytes_and_snapshot_is_stable(tmp_path):
             with pytest.raises(ValueError, match="snapshot changed"):
                 experiment._verify_snapshot_hashes(paths, hashes)
     assert snapshot_path is not None and not snapshot_path.exists()
-    assert not list(restricted.glob(".token-limit-snapshot-*"))
+    assert not list(restricted.glob(experiment.SNAPSHOT_DIR_PREFIX + "*"))
 
 
 def test_snapshot_tampered_between_copy_and_lock_is_rejected_inside_lock(tmp_path, monkeypatch):
@@ -683,7 +683,7 @@ def test_snapshot_tampered_between_copy_and_lock_is_rejected_inside_lock(tmp_pat
     with pytest.raises(ValueError, match="snapshot changed"):
         with experiment._snapshot_files({"synthetic_input": source}, restricted):
             pytest.fail("Tampered snapshot bytes must never be yielded to consumers")
-    assert not list(restricted.glob(".token-limit-snapshot-*"))
+    assert not list(restricted.glob(experiment.SNAPSHOT_DIR_PREFIX + "*"))
 
 
 def test_snapshot_lock_rejects_hard_linked_snapshot(tmp_path):
@@ -854,7 +854,7 @@ def test_snapshot_detects_source_change_during_copy_and_cleans_temp_directory(tm
     with pytest.raises(ValueError, match="changed while"):
         with experiment._snapshot_files({"synthetic_input": source}, restricted):
             pytest.fail("A changed source must not be yielded to consumers")
-    assert not list(restricted.glob(".token-limit-snapshot-*"))
+    assert not list(restricted.glob(experiment.SNAPSHOT_DIR_PREFIX + "*"))
 
 
 def test_path_traversal_is_rejected(tmp_path):
@@ -1029,7 +1029,7 @@ def test_cli_output_target_matrix_rejects_reserved_and_external_paths(
     assert status == 2
     assert str(tmp_path) not in captured.err
     assert not (restricted / "TokenLimitExperiment").exists()
-    assert not list(restricted.glob(".token-limit-run-staging-*"))
+    assert not list(restricted.glob(experiment.RUN_STAGING_PREFIX + "*"))
     records = list(provenance.glob("token_limit_*.json"))
     assert len(records) == 1
     assert json.loads(records[0].read_text(encoding="utf-8"))["status"] == "failed"
@@ -1222,7 +1222,7 @@ def test_snapshot_verification_failure_discards_staged_outputs_and_marks_provena
     assert "blk_101" not in captured.err
     assert "synthetic evidence" not in captured.err
     assert not final_output.exists()
-    assert not list(restricted.glob(".token-limit-run-staging-*"))
+    assert not list(restricted.glob(experiment.RUN_STAGING_PREFIX + "*"))
     records = list(provenance.glob("token_limit_*.json"))
     assert len(records) == 1
     record = json.loads(records[0].read_text(encoding="utf-8"))
@@ -1235,7 +1235,7 @@ def test_rename_failure_cleans_only_this_staging_directory_and_marks_failed(
 ):
     evaluation_root, restricted, _inputs, provenance, block_file = _prepare_cli_inputs(tmp_path)
     _install_fake_cli_run(monkeypatch)
-    other_staging = restricted / ".token-limit-run-staging-other-attempt"
+    other_staging = restricted / f"{experiment.RUN_STAGING_PREFIX}other-attempt"
     other_staging.mkdir()
     (other_staging / "keep.txt").write_text("synthetic", encoding="utf-8")
 
@@ -1251,7 +1251,7 @@ def test_rename_failure_cleans_only_this_staging_directory_and_marks_failed(
     records = list(provenance.glob("token_limit_*.json"))
     assert status == 2
     assert not (restricted / "TokenLimitExperiment").exists()
-    assert not list(restricted.glob(".token-limit-run-staging-*")) or list(restricted.glob(".token-limit-run-staging-*")) == [other_staging]
+    assert not list(restricted.glob(experiment.RUN_STAGING_PREFIX + "*")) or list(restricted.glob(experiment.RUN_STAGING_PREFIX + "*")) == [other_staging]
     assert (other_staging / "keep.txt").is_file()
     assert len(records) == 1
     assert json.loads(records[0].read_text(encoding="utf-8"))["status"] == "failed"
@@ -1265,7 +1265,7 @@ def test_cleanup_failure_marks_staging_invalid_and_reports_category(tmp_path, mo
     original_rmtree = experiment.shutil.rmtree
 
     def fail_staging_cleanup(path, *args, **kwargs):
-        if Path(path).name.startswith(".token-limit-run-staging-"):
+        if Path(path).name.startswith(experiment.RUN_STAGING_PREFIX):
             raise OSError(f"private path {tmp_path}; blk_secret; synthetic log evidence")
         return original_rmtree(path, *args, **kwargs)
 
@@ -1276,7 +1276,7 @@ def test_cleanup_failure_marks_staging_invalid_and_reports_category(tmp_path, mo
     ])
 
     captured = capsys.readouterr()
-    staging = list(restricted.glob(".token-limit-run-staging-*"))
+    staging = list(restricted.glob(experiment.RUN_STAGING_PREFIX + "*"))
     records = list(provenance.glob("token_limit_*.json"))
     assert status == 2
     assert len(staging) == 1
@@ -1315,7 +1315,7 @@ def test_failed_provenance_update_failure_is_reported_without_sensitive_details(
     records = list(provenance.glob("token_limit_*.json"))
     assert status == 2
     assert not (restricted / "TokenLimitExperiment").exists()
-    assert not list(restricted.glob(".token-limit-run-staging-*"))
+    assert not list(restricted.glob(experiment.RUN_STAGING_PREFIX + "*"))
     assert len(records) == 1
     assert json.loads(records[0].read_text(encoding="utf-8"))["status"] == "running"
     assert "provenance_update_failure" in captured.err
@@ -1411,7 +1411,7 @@ def test_incomplete_summary_is_failed_and_never_published(tmp_path, monkeypatch,
     records = list(provenance.glob("token_limit_*.json"))
     assert status == 1
     assert not (restricted / "TokenLimitExperiment").exists()
-    assert not list(restricted.glob(".token-limit-run-staging-*"))
+    assert not list(restricted.glob(experiment.RUN_STAGING_PREFIX + "*"))
     assert len(records) == 1
     record = json.loads(records[0].read_text(encoding="utf-8"))
     assert record["status"] == "failed"
@@ -1443,7 +1443,7 @@ def test_staged_output_consistency_failure_happens_before_rename(
     assert status == 2
     assert rename_calls == []
     assert not (restricted / "TokenLimitExperiment").exists()
-    assert not list(restricted.glob(".token-limit-run-staging-*"))
+    assert not list(restricted.glob(experiment.RUN_STAGING_PREFIX + "*"))
     assert len(records) == 1
     assert json.loads(records[0].read_text(encoding="utf-8"))["status"] == "failed"
     assert "synthetic log evidence" not in captured.err
@@ -1885,7 +1885,7 @@ def test_gate_rejects_existing_claim_before_snapshot_or_model(tmp_path, monkeypa
         with experiment._verified_preparation(block_file, restricted, mode="run"):
             pytest.fail("A claimed package must not be released")
     assert hermetic_prepared_acl == []
-    assert not list(restricted.glob(".token-limit-snapshot-*"))
+    assert not list(restricted.glob(experiment.SNAPSHOT_DIR_PREFIX + "*"))
 
 
 def test_concurrent_runner_losing_the_claim_makes_no_model_call(tmp_path, monkeypatch, capsys):
@@ -1923,7 +1923,7 @@ def test_interrupted_run_leaves_claim_and_blocks_replay(tmp_path, monkeypatch, c
     with pytest.raises(KeyboardInterrupt):
         experiment.main(["--evaluation-root", str(evaluation_root), "--block-id-file", str(block_file)])
     assert json.loads(_consumption_path(restricted).read_text(encoding="utf-8"))["status"] == "CLAIMED"
-    assert not list(restricted.glob(".token-limit-snapshot-*"))
+    assert not list(restricted.glob(experiment.SNAPSHOT_DIR_PREFIX + "*"))
 
     monkeypatch.setattr(
         experiment, "_execute_verified", lambda *_a, **_k: pytest.fail("replay must not reach the model"),
@@ -1977,14 +1977,14 @@ def test_consumed_write_failure_rolls_back_output_and_fails_closed(tmp_path, mon
 
 def test_consumption_transition_rules():
     record = {
-        "schema_version": 1, "preparation_id": "a" * 32, "manifest_sha256": "b" * 64,
+        "schema_version": experiment.LOCKED_RECORD_SCHEMA, "preparation_id": "a" * 32, "manifest_sha256": "b" * 64,
         "attempt_id": "c" * 32, "output_name": "run", "status": "CONSUMED",
         "claimed_at_utc": datetime.now(timezone.utc).isoformat(),
         "updated_at_utc": datetime.now(timezone.utc).isoformat(),
     }
     with pytest.raises(ValueError, match="transition"):
         experiment._set_consumption_status(Path("unused.json"), record, "FAILED")
-    for bad in ({"status": "READY"}, {"output_name": "../escape"}, {"attempt_id": "blk_1"}, {"extra": 1}):
+    for bad in ({"status": "READY"}, {"output_name": "../escape"}, {"attempt_id": "blk_1"}, {"extra": 1}, {"schema_version": 1}):
         with pytest.raises(ValueError, match="consumption record"):
             experiment._validate_consumption_record(
                 {**record, **bad}, preparation_id="a" * 32, manifest_sha256="b" * 64,
@@ -1995,7 +1995,7 @@ def test_reserved_internal_names_cannot_be_used_as_output(tmp_path, monkeypatch)
     _evaluation, restricted, _inputs, _provenance, block_file = _prepare_cli_inputs(tmp_path)
     _install_fake_cli_run(monkeypatch)
     with pytest.raises(experiment.TokenLimitExperimentError):
-        experiment.run_experiment(block_file, restricted / ".token-limit-run-staging-x", restricted_root=restricted)
+        experiment.run_experiment(block_file, restricted / f"{experiment.RUN_STAGING_PREFIX}x", restricted_root=restricted)
     assert not _consumption_path(restricted).exists()
 
 
