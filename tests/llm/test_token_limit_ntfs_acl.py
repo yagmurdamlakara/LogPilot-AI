@@ -163,9 +163,21 @@ def test_real_acl_gate_runs_consumes_and_finalizes_once(ntfs_tmp_path, monkeypat
     consumption = restricted / "Provenance" / f"{experiment.CONSUMPTION_RECORD_PREFIX}{PREPARATION_ID}.json"
     assert json.loads(consumption.read_text(encoding="utf-8"))["status"] == "CONSUMED"
 
-    # Finalize re-verifies the real DACLs, including the consumption and run records.
+    # Finalize re-verifies the real DACLs, including the consumption and run records,
+    # verifies every source artifact against the run's manifest and never writes them.
+    source_before = {path.name: path.read_bytes() for path in output.iterdir()}
     finalized = experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
     assert finalized["target_block_ids"] == summary["target_block_ids"]
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == source_before
+    [derived] = restricted.glob(experiment.FINALIZED_OUTPUT_PREFIX + "*")
+    assert experiment.verify_finalized_output(derived, restricted_root=restricted)["status"] == "verified"
+
+    # A changed source artifact is refused under real DACLs too.
+    with (output / "experiment_results.csv").open("a", encoding="utf-8") as stream:
+        stream.write("forged\n")
+    with pytest.raises(ValueError):
+        experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    assert len(list(restricted.glob(experiment.FINALIZED_OUTPUT_PREFIX + "*"))) == 1
 
     with pytest.raises(experiment.TokenLimitExperimentError) as error:
         experiment.run_experiment(block_file, restricted / "ntfs-replay", restricted_root=restricted)
