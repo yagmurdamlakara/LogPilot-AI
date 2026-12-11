@@ -11,6 +11,8 @@ import ctypes.wintypes
 from dataclasses import dataclass, field
 from functools import wraps
 import hashlib
+import importlib
+import importlib.machinery
 import json
 import math
 import os
@@ -97,6 +99,27 @@ OPERATION_LOCK_NAME = ".token-limit-operation.lock"
 SNAPSHOT_DIR_PREFIX = ".token-limit-snapshot-"
 RUN_STAGING_PREFIX = ".token-limit-run-staging-"
 RECOVERY_RECORD_PREFIX = "token-limit-recovery-"
+# Project files on the token-limit code path: the preparer, the runner, and
+# every project module the runner imports, directly or lazily. Prepare records
+# their hashes; the gate refuses to run unless the code about to run matches.
+CODE_INTEGRITY_FILES = (
+    "scripts/prepare_token_limit_inputs.ps1",
+    "scripts/retry_failed_week3_llm_blocks.py",
+    "scripts/run_token_limit_experiment.py",
+    "src/__init__.py",
+    "src/inference/__init__.py",
+    "src/inference/feature_builder.py",
+    "src/inference/predictor.py",
+    "src/llm/__init__.py",
+    "src/llm/analyzer.py",
+    "src/llm/client.py",
+    "src/llm/prompts.py",
+    "src/llm/schemas.py",
+    "src/preprocessing/__init__.py",
+    "src/preprocessing/log_parser.py",
+    "src/privacy.py",
+)
+CODE_FILE_MAX_BYTES = 4 * 1024 * 1024
 HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 # Internal coordination tokens. They prevent accidental misuse of private
@@ -810,6 +833,133 @@ def _validate_utc_timestamp(value: Any) -> bool:
     return parsed.tzinfo is not None and parsed.utcoffset() == timezone.utc.utcoffset(parsed)
 
 
+def code_file_digest(path: Path) -> str:
+    """SHA-256 of a source file, with CRLF normalized to LF.
+
+    Line endings do not change what Python or PowerShell executes, so two
+    checkouts of the same commit with different ``core.autocrlf`` settings
+    produce the same digest. Every other byte counts.
+    """
+    data = _read_bounded_bytes(path, CODE_FILE_MAX_BYTES)
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _code_module_name(relative: str) -> str | None:
+    if not relative.endswith(".py"):
+        return None
+    parts = relative[:-len(".py")].split("/")
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _module_origin_without_import(module_name: str) -> str | None:
+    """Locate the file that importing ``module_name`` would execute, without executing it.
+
+    Modules that are already loaded report the file they were loaded from.
+    For the rest, each package level is resolved with the standard path finder
+    against the search locations of the level above, so no package
+    ``__init__`` and no module body runs before its hash has been compared.
+    ``importlib.util.find_spec`` is not used, because it imports parent
+    packages. If a later import resolves differently (another meta-path
+    finder), the post-import location check rejects it.
+    """
+    parts = module_name.split(".")
+    search: list[str] | None = None
+    origin: str | None = None
+    for index in range(len(parts)):
+        name = ".".join(parts[: index + 1])
+        module = sys.modules.get(name)
+        if module is not None:
+            origin = getattr(module, "__file__", None)
+            locations = getattr(module, "__path__", None)
+        else:
+            spec = importlib.machinery.PathFinder.find_spec(name, search)
+            if spec is None:
+                return None
+            origin = spec.origin if spec.has_location else None
+            locations = spec.submodule_search_locations
+        search = list(locations) if locations is not None else None
+    return origin
+
+
+def _running_code_paths() -> dict[str, Path]:
+    """Map each recorded code file to the file that is, or will be, executed.
+
+    Paths come only from this repository's location, never from the manifest
+    or the working directory. Nothing is imported here: a loaded module is
+    identified by the file it was loaded from, and a module not yet loaded by
+    the file the import system would load. Either must be the expected file
+    in this repository; a shadowing copy elsewhere is rejected.
+
+    Trust boundary: this runner and the modules it imports at start-up
+    (``scripts/retry_failed_week3_llm_blocks.py``, ``src/__init__.py`` and
+    ``src/privacy.py``) have already run when this check executes. A change
+    to them is still detected and refused before any claim or model call,
+    but their module-level code cannot be held back by an in-process check.
+    """
+    root = ROOT.resolve()
+    paths: dict[str, Path] = {}
+    for relative in CODE_INTEGRITY_FILES:
+        expected = (root / relative).resolve()
+        if relative == "scripts/run_token_limit_experiment.py":
+            loaded: str | None = __file__
+        elif (module_name := _code_module_name(relative)) is not None:
+            try:
+                loaded = _module_origin_without_import(module_name)
+            except (ImportError, OSError, ValueError):
+                loaded = None
+            if loaded is None:
+                raise ValueError("Token-limit code could not be loaded for verification.")
+        else:
+            loaded = str(expected)
+        if not loaded or Path(loaded).resolve() != expected:
+            raise ValueError("Token-limit code was loaded from an unexpected location.")
+        paths[relative] = expected
+    return paths
+
+
+def current_code_hashes() -> dict[str, str]:
+    """Hash the token-limit code that this process runs or will import."""
+    paths = _running_code_paths()
+    try:
+        return {relative: code_file_digest(path) for relative, path in paths.items()}
+    except (OSError, ValueError):
+        raise ValueError("Token-limit code is missing, unreadable or oversized.") from None
+
+
+def _load_verified_code() -> None:
+    """Import the verified modules that are not loaded yet, and check where they came from."""
+    root = ROOT.resolve()
+    for relative in CODE_INTEGRITY_FILES:
+        module_name = _code_module_name(relative)
+        if module_name is None or relative == "scripts/run_token_limit_experiment.py":
+            continue
+        try:
+            module = importlib.import_module(module_name)
+        except Exception:
+            raise ValueError("Token-limit code could not be loaded for verification.") from None
+        loaded = getattr(module, "__file__", None)
+        if not loaded or Path(loaded).resolve() != (root / relative).resolve():
+            raise ValueError("Token-limit code was loaded from an unexpected location.")
+
+
+def _verify_code_integrity(recorded: Any) -> None:
+    """Fail closed unless the code to run is identical to the prepared code.
+
+    Hashes are compared before any not-yet-loaded module is imported; only
+    then are those modules imported, so their code never runs unverified.
+    """
+    if (
+        not isinstance(recorded, dict) or set(recorded) != set(CODE_INTEGRITY_FILES)
+        or any(not isinstance(value, str) or not HEX64.fullmatch(value) for value in recorded.values())
+    ):
+        raise ValueError("Preparation code metadata is invalid.")
+    if current_code_hashes() != recorded:
+        raise ValueError("Prepared code does not match the token-limit code that would run.")
+    _load_verified_code()
+
+
 def _validate_preparation_snapshot(
     snapshot_paths: Mapping[str, Path],
     snapshot_hashes: Mapping[str, str],
@@ -845,15 +995,7 @@ def _validate_preparation_snapshot(
         or any(type(value) is not int or value < 0 for value in source_sizes.values())
     ):
         raise ValueError("Preparation source metadata is invalid.")
-    expected_code_names = {
-        "preparation_script", "token_limit_runner", "retry_runner", "llm_schema", "evidence_extractor",
-    }
-    code_hashes = manifest.get("code_sha256")
-    if (
-        not isinstance(code_hashes, dict) or set(code_hashes) != expected_code_names
-        or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in code_hashes.values())
-    ):
-        raise ValueError("Preparation code metadata is invalid.")
+    _verify_code_integrity(manifest.get("code_sha256"))
     archive = manifest.get("raw_response_archive")
     if (
         not isinstance(archive, dict) or set(archive) != {"file_count", "aggregate_sha256"}

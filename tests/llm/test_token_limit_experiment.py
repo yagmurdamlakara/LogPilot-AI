@@ -112,11 +112,8 @@ def _write_test_preparation_package(restricted, block_file):
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "source_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in hashed_sources.values()},
         "source_sizes_bytes": {path.name: path.stat().st_size for path in hashed_sources.values()},
-        "code_sha256": {
-            name: "0" * 64 for name in (
-                "preparation_script", "token_limit_runner", "retry_runner", "llm_schema", "evidence_extractor",
-            )
-        },
+        # The gate compares these with the code that runs, so they are real.
+        "code_sha256": experiment.current_code_hashes(),
         "raw_response_archive": {"file_count": 20, "aggregate_sha256": "1" * 64},
         "excluded_original_comparison_sha256": "2" * 64,
         "prepared_input_sha256": {

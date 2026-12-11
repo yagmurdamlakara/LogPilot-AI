@@ -380,7 +380,7 @@ function ConvertFrom-PythonFailureLine {
         'DONE_REASON_VALUE', 'COMPARISON_SCOPE', 'RUNNER_FILTER_COUNT', 'STAGING_NOT_AVAILABLE',
         'DERIVED_FILE_VALIDATION', 'STAGING_FILE_SET', 'STAGED_COPY_HASH',
         'SOURCE_CHANGED_DURING_PREPARATION', 'PYTHON_ARGUMENT_COUNT',
-        'PYTHON_INVALID_MODE', 'PYTHON_INVALID_SENTINEL'
+        'PYTHON_INVALID_MODE', 'PYTHON_INVALID_SENTINEL', 'CODE_SCOPE'
     )
     $lineIsInteger = ($record.line_number -is [int]) -or ($record.line_number -is [long])
     if ($record.phase -isnot [string] -or $record.phase -notin $validPhases -or
@@ -424,7 +424,7 @@ SAFE_VALIDATION_CODES = {
     "ATTEMPT_SOURCE_ALIGNMENT", "DONE_REASON_ALIGNMENT", "SCHEMA_OR_EVIDENCE_VALIDATION",
     "PARSE_STATUS_ALIGNMENT", "DIAGNOSTIC_ALIGNMENT", "DONE_REASON_VALUE", "COMPARISON_SCOPE",
     "RUNNER_FILTER_COUNT", "STAGING_NOT_AVAILABLE", "DERIVED_FILE_VALIDATION", "STAGING_FILE_SET",
-    "PYTHON_ARGUMENT_COUNT", "PYTHON_INVALID_MODE", "PYTHON_INVALID_SENTINEL",
+    "PYTHON_ARGUMENT_COUNT", "PYTHON_INVALID_MODE", "PYTHON_INVALID_SENTINEL", "CODE_SCOPE",
 }
 SAFE_INTEGRITY_CODES = {
     "COPY_HASH_MISMATCH", "STAGED_COPY_HASH", "SOURCE_CHANGED_DURING_PREPARATION",
@@ -543,14 +543,15 @@ def main():
     source_hashes = {name: digest(path) for name, path in sources.items()}
     excluded_comparison_hash = digest(excluded_comparison)
     archive_hash, archive_count = archive_digest(raw_dir)
-    code_paths = {
-        "preparation_script": script_path,
-        "token_limit_runner": repo / "scripts" / "run_token_limit_experiment.py",
-        "retry_runner": repo / "scripts" / "retry_failed_week3_llm_blocks.py",
-        "llm_schema": repo / "src" / "llm" / "schemas.py",
-        "evidence_extractor": repo / "src" / "inference" / "predictor.py",
-    }
-    code_hashes = {name: digest(path) for name, path in code_paths.items()}
+    # The runner owns the list of code files and the digest; it refuses to run
+    # unless the code it is about to run hashes to exactly these values.
+    if script_path.resolve() != (repo / "scripts" / "prepare_token_limit_inputs.ps1").resolve():
+        raise ValueError("CODE_SCOPE")
+    from scripts.run_token_limit_experiment import current_code_hashes
+    try:
+        code_hashes = current_code_hashes()
+    except ValueError:
+        raise ValueError("CODE_SCOPE") from None
     source_sizes = {name: path.stat().st_size for name, path in sources.items()}
     passed("PYTHON_SOURCE_HASH")
 

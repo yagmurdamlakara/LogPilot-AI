@@ -289,3 +289,16 @@ def test_real_acl_crash_is_recovered_and_replay_stays_blocked(ntfs_tmp_path, mon
             restricted / "Inputs" / "block_ids.txt", restricted / "ntfs-replay", restricted_root=restricted,
         )
     assert error.value.category == "preparation_already_consumed"
+
+
+def test_real_acl_gate_rejects_changed_code_before_claim(ntfs_tmp_path, monkeypatch):
+    restricted = _build_package(ntfs_tmp_path)
+    _install_synthetic_run(monkeypatch)
+    real = experiment.current_code_hashes()
+    monkeypatch.setattr(experiment, "current_code_hashes", lambda: {**real, "src/llm/prompts.py": "0" * 64})
+    with pytest.raises(experiment.TokenLimitExperimentError) as error:
+        experiment.run_experiment(
+            restricted / "Inputs" / "block_ids.txt", restricted / "ntfs-run", restricted_root=restricted,
+        )
+    assert error.value.category == "input_or_validation_failure"
+    assert not (restricted / "Provenance" / f"{experiment.CONSUMPTION_RECORD_PREFIX}{PREPARATION_ID}.json").exists()
