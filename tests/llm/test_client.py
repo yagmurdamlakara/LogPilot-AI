@@ -25,8 +25,8 @@ class FakeHTTPResponse:
     def __exit__(self, *_args):
         return False
 
-    def read(self):
-        return self.payload
+    def read(self, size=-1):
+        return self.payload if size < 0 else self.payload[:size]
 
 
 def envelope(**updates):
@@ -261,3 +261,25 @@ def test_large_http_error_body_is_never_read(monkeypatch):
         OllamaClient().generate_json_with_metadata(system_prompt="s", user_prompt="u")
     assert body.read_calls == 0
     assert body.closed
+
+
+def test_oversized_ollama_response_is_rejected_without_retaining_body(monkeypatch):
+    from src.llm.client import MAX_OLLAMA_RESPONSE_BYTES
+
+    private_marker = b"PRIVATE_RESPONSE_MARKER"
+    oversized = private_marker + (b"x" * MAX_OLLAMA_RESPONSE_BYTES)
+    response = FakeHTTPResponse(oversized)
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(OllamaProtocolError, match="size limit") as error:
+        OllamaClient().generate_json_with_metadata(
+            system_prompt="s", user_prompt="u", attempt_id="bounded-response"
+        )
+
+    assert response.payload.startswith(private_marker)
+    assert error.value.attempt_id == "bounded-response"
+    assert error.value.raw_response is None
+    assert private_marker.decode() not in str(error.value)
+    diagnostic = error.value.to_diagnostic_record()
+    assert diagnostic["error_kind"] == "protocol"
+    assert "raw_response" not in diagnostic
