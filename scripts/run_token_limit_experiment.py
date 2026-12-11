@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
@@ -92,6 +92,11 @@ RESULTS_JSON_MAX_BYTES = 32 * 1024 * 1024
 SUMMARY_JSON_MAX_BYTES = 1024 * 1024
 RAW_RECORD_MAX_BYTES = 4 * 1024 * 1024
 OUTPUT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Every run, finalize and recovery holds this lock for its whole duration.
+OPERATION_LOCK_NAME = ".token-limit-operation.lock"
+SNAPSHOT_DIR_PREFIX = ".token-limit-snapshot-"
+RUN_STAGING_PREFIX = ".token-limit-run-staging-"
+RECOVERY_RECORD_PREFIX = "token-limit-recovery-"
 HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 # Internal coordination tokens. They prevent accidental misuse of private
@@ -126,6 +131,10 @@ class _OutputProvenanceMismatch(RuntimeError):
 
 class _IncompleteExperimentError(RuntimeError):
     pass
+
+
+class _OperationBusyError(RuntimeError):
+    """Another live process holds the restricted-root operation lock."""
 
 
 def _selected_restricted_root(restricted_root: Path | None = None) -> Path:
@@ -471,11 +480,23 @@ def _copy_and_hash_snapshot(source: Path, destination: Path) -> str:
     return copied_digest
 
 
-@contextmanager
-def _lock_snapshot_files_read_only(snapshot_paths: Mapping[str, Path]) -> Iterator[None]:
-    """Hold Windows read handles that deny concurrent writes, deletes, and replacement."""
-    if os.name != "nt":
-        raise RuntimeError("Immutable token-limit snapshots require Windows file-sharing locks.")
+class _ByHandleFileInformation(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", ctypes.wintypes.DWORD),
+        ("ftCreationTime", ctypes.wintypes.FILETIME),
+        ("ftLastAccessTime", ctypes.wintypes.FILETIME),
+        ("ftLastWriteTime", ctypes.wintypes.FILETIME),
+        ("dwVolumeSerialNumber", ctypes.wintypes.DWORD),
+        ("nFileSizeHigh", ctypes.wintypes.DWORD),
+        ("nFileSizeLow", ctypes.wintypes.DWORD),
+        ("nNumberOfLinks", ctypes.wintypes.DWORD),
+        ("nFileIndexHigh", ctypes.wintypes.DWORD),
+        ("nFileIndexLow", ctypes.wintypes.DWORD),
+    ]
+
+
+def _win32_file_api() -> tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]:
+    """Return typed CreateFileW, CloseHandle and GetFileInformationByHandle."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     create_file = kernel32.CreateFileW
     create_file.argtypes = [
@@ -488,31 +509,77 @@ def _lock_snapshot_files_read_only(snapshot_paths: Mapping[str, Path]) -> Iterat
     close_handle.argtypes = [ctypes.wintypes.HANDLE]
     close_handle.restype = ctypes.wintypes.BOOL
     get_file_info = kernel32.GetFileInformationByHandle
-
-    class _ByHandleFileInformation(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", ctypes.wintypes.DWORD),
-            ("ftCreationTime", ctypes.wintypes.FILETIME),
-            ("ftLastAccessTime", ctypes.wintypes.FILETIME),
-            ("ftLastWriteTime", ctypes.wintypes.FILETIME),
-            ("dwVolumeSerialNumber", ctypes.wintypes.DWORD),
-            ("nFileSizeHigh", ctypes.wintypes.DWORD),
-            ("nFileSizeLow", ctypes.wintypes.DWORD),
-            ("nNumberOfLinks", ctypes.wintypes.DWORD),
-            ("nFileIndexHigh", ctypes.wintypes.DWORD),
-            ("nFileIndexLow", ctypes.wintypes.DWORD),
-        ]
-
     get_file_info.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInformation)]
     get_file_info.restype = ctypes.wintypes.BOOL
+    return create_file, close_handle, get_file_info
+
+
+_WIN32_INVALID_HANDLE = ctypes.c_void_p(-1).value
+_WIN32_ERROR_SHARING_VIOLATION = 32
+_WIN32_ERROR_LOCK_VIOLATION = 33
+_WIN32_DIRECTORY_ATTRIBUTE = 0x00000010
+_WIN32_REPARSE_ATTRIBUTE = 0x00000400
+
+
+@contextmanager
+def _operation_lock(restricted_root: Path) -> Iterator[None]:
+    """Hold the restricted-root operation lock for one run, finalize or recovery.
+
+    The lock file is opened with no sharing, so any second opener fails with a
+    sharing violation. Windows closes the handle when the owning process ends,
+    including a hard crash or a forced termination, and the handle is not
+    inheritable. A lock that can be acquired therefore proves that no process
+    is still inside a token-limit operation on this restricted root. The file
+    is never deleted, so there is no window in which two holders see
+    different files.
+    """
+    if os.name != "nt":
+        raise RuntimeError("The token-limit operation lock requires Windows.")
+    root = _resolve_under_root(Path(restricted_root), Path(restricted_root).parent, must_exist=True)
+    lock_path = _resolve_under_root(root / OPERATION_LOCK_NAME, root, must_exist=False)
+    if lock_path.parent != root:
+        raise ValueError("Operation lock location is invalid.")
+    create_file, close_handle, get_file_info = _win32_file_api()
+    generic_read_write = 0x80000000 | 0x40000000
+    no_sharing = 0
+    open_always = 4
+    normal_file = 0x00000080
+    open_reparse_point = 0x00200000
+    handle = create_file(
+        str(lock_path), generic_read_write, no_sharing, None,
+        open_always, normal_file | open_reparse_point, None,
+    )
+    if handle == _WIN32_INVALID_HANDLE:
+        if ctypes.get_last_error() in {_WIN32_ERROR_SHARING_VIOLATION, _WIN32_ERROR_LOCK_VIOLATION}:
+            raise _OperationBusyError("Another token-limit operation is active on this restricted root.")
+        raise OSError("Token-limit operation lock is unavailable.")
+    try:
+        info = _ByHandleFileInformation()
+        if not get_file_info(handle, ctypes.byref(info)):
+            raise OSError("Token-limit operation lock metadata could not be verified.")
+        if info.dwFileAttributes & (_WIN32_DIRECTORY_ATTRIBUTE | _WIN32_REPARSE_ATTRIBUTE):
+            raise ValueError("Token-limit operation lock is not a regular non-reparse file.")
+        if info.nNumberOfLinks != 1:
+            raise ValueError("Token-limit operation lock has unexpected hard links.")
+        yield
+    finally:
+        close_handle(handle)
+
+
+@contextmanager
+def _lock_snapshot_files_read_only(snapshot_paths: Mapping[str, Path]) -> Iterator[None]:
+    """Hold Windows read handles that deny concurrent writes, deletes, and replacement."""
+    if os.name != "nt":
+        raise RuntimeError("Immutable token-limit snapshots require Windows file-sharing locks.")
+    create_file, close_handle, get_file_info = _win32_file_api()
     generic_read = 0x80000000
     share_read_only = 0x00000001
     open_existing = 3
     open_reparse_point = 0x00200000
     normal_file = 0x00000080
-    invalid_handle = ctypes.c_void_p(-1).value
-    directory_attribute = 0x00000010
-    reparse_attribute = 0x00000400
+    invalid_handle = _WIN32_INVALID_HANDLE
+    directory_attribute = _WIN32_DIRECTORY_ATTRIBUTE
+    reparse_attribute = _WIN32_REPARSE_ATTRIBUTE
     handles: list[Any] = []
 
     def release() -> None:
@@ -578,7 +645,7 @@ def _snapshot_files(
 
     try:
         temporary_context = tempfile.TemporaryDirectory(
-            prefix=".token-limit-snapshot-", dir=resolved_root
+            prefix=SNAPSHOT_DIR_PREFIX, dir=resolved_root
         )
     except OSError:
         raise OSError("Restricted snapshot workspace could not be created.") from None
@@ -1309,6 +1376,7 @@ PROVENANCE_ERROR_CATEGORIES = frozenset({
     "output_conflict", "restricted_storage_failure", "input_or_validation_failure",
     "experiment_failure", "incomplete_or_invalid_results", "provenance_update_failure",
     "staging_cleanup_failure", "output_provenance_mismatch", "preparation_already_consumed",
+    "operation_in_progress", "interrupted_operation",
 })
 
 
@@ -1351,6 +1419,8 @@ def _build_provenance_record(
 
 
 def _safe_error_category(exc: Exception) -> str:
+    if isinstance(exc, _OperationBusyError):
+        return "operation_in_progress"
     if isinstance(exc, _PreparationConsumedError):
         return "preparation_already_consumed"
     if isinstance(exc, _OutputProvenanceMismatch):
@@ -1550,7 +1620,7 @@ def _remove_owned_staging(
     directory: Path, restricted_root: Path, expected_identity: tuple[int, int] | None,
 ) -> None:
     safe_directory = _resolve_experiment_output_dir(directory, restricted_root)
-    if not safe_directory.name.startswith(".token-limit-run-staging-"):
+    if not safe_directory.name.startswith(RUN_STAGING_PREFIX):
         raise _StagingCleanupError("Owned staging directory could not be verified.") from None
     if not safe_directory.exists():
         return
@@ -1904,7 +1974,9 @@ def finalize_existing_outputs(
         uuid.uuid4().hex, {}, status="failed", operation="finalize",
     )
     record_path: Path | None = None
+    operation_lock = ExitStack()
     try:
+        operation_lock.enter_context(_operation_lock(selected_root))
         with _verified_preparation(block_path, selected_root, mode="finalize") as verified:
             consumption = verified.consumption
             if os.path.normcase(consumption["output_name"]) != os.path.normcase(output_dir.name):
@@ -1928,6 +2000,8 @@ def finalize_existing_outputs(
         except Exception:
             pass
         raise
+    finally:
+        operation_lock.close()
     return summary
 
 
@@ -2048,6 +2122,7 @@ def _run_pipeline(
     consumption_path: Path | None = None
     consumption_record: dict[str, Any] | None = None
     provenance_dir = restricted_root / "Provenance"
+    operation_lock = ExitStack()
 
     def mark_failed_consumption() -> None:
         # Best effort: a claim that cannot be marked FAILED stays CLAIMED, which
@@ -2066,6 +2141,9 @@ def _run_pipeline(
         if output_path.exists():
             raise FileExistsError("Refusing to overwrite existing restricted output.")
         block_id_path = _resolve_under_root(block_id_file, restricted_root, must_exist=True)
+        # Held until cleanup below has finished, so recovery can never mistake
+        # this run's snapshot, staging directory or claim for an abandoned one.
+        operation_lock.enter_context(_operation_lock(restricted_root))
         with _verified_preparation(block_id_path, restricted_root, mode="run") as verified:
             provenance_record["input_sha256"] = dict(verified.input_hashes)
             provenance_record["preparation_id"] = verified.preparation_id
@@ -2077,7 +2155,7 @@ def _run_pipeline(
             provenance_path = _write_provenance_state(
                 provenance_record, restricted_root=restricted_root
             )
-            staging_output = restricted_root / f".token-limit-run-staging-{attempt_id}"
+            staging_output = restricted_root / f"{RUN_STAGING_PREFIX}{attempt_id}"
             staging_output = _resolve_experiment_output_dir(staging_output, restricted_root)
             staging_output.mkdir(parents=False, exist_ok=False)
             staging_output_claimed = True
@@ -2154,6 +2232,8 @@ def _run_pipeline(
             messages.append("Token-limit output/provenance mismatch: output_provenance_mismatch; manual review is required.")
         if provenance_update_failed:
             messages.append("Token-limit provenance update failed: provenance_update_failure; recorded state requires review.")
+        elif isinstance(exc, _OperationBusyError):
+            messages.append("Token-limit experiment stopped: operation_in_progress; another run, finalize or recovery is active.")
         elif isinstance(exc, _ProvenanceUpdateError):
             messages.append("Token-limit provenance update failed: provenance_update_failure; output was not accepted as complete.")
         elif isinstance(exc, _PreparationConsumedError):
@@ -2161,6 +2241,8 @@ def _run_pipeline(
         else:
             messages.append(f"Token-limit experiment stopped: {type(exc).__name__}; details omitted.")
         return _PipelineOutcome(2, category=category, message="\n".join(messages))
+    finally:
+        operation_lock.close()
     return _PipelineOutcome(0, summary=summary)
 
 
@@ -2189,6 +2271,228 @@ def run_experiment(
     return outcome.summary
 
 
+RECOVERY_DIRECTORY_KINDS = ((SNAPSHOT_DIR_PREFIX, "snapshot_workspace"), (RUN_STAGING_PREFIX, "run_staging"))
+
+
+def _is_reparse_or_link(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _tree_is_plain(directory: Path) -> bool:
+    """Return True when nothing under ``directory`` is a link or reparse point."""
+    pending = [directory]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    metadata = entry.stat(follow_symlinks=False)
+                    if _is_reparse_or_link(metadata):
+                        return False
+                    if stat.S_ISDIR(metadata.st_mode):
+                        pending.append(Path(entry.path))
+        except OSError:
+            return False
+    return True
+
+
+def _remove_abandoned_tree(directory: Path) -> None:
+    def clear_read_only(function, path, _error):
+        os.chmod(path, stat.S_IWRITE)
+        function(path)
+
+    shutil.rmtree(directory, onexc=clear_read_only)
+
+
+def _recovery_item(kind: str, name: str, outcome: str) -> dict[str, str]:
+    return {"kind": kind, "name": name, "outcome": outcome}
+
+
+def _recover_abandoned_directories(root: Path, *, apply: bool) -> list[dict[str, str]]:
+    items = []
+    with os.scandir(root) as entries:
+        candidates = sorted(entries, key=lambda entry: entry.name)
+    for entry in candidates:
+        kind = next((kind for prefix, kind in RECOVERY_DIRECTORY_KINDS if entry.name.startswith(prefix)), None)
+        if kind is None:
+            continue
+        try:
+            metadata = entry.stat(follow_symlinks=False)
+        except OSError:
+            items.append(_recovery_item(kind, entry.name, "manual_review_required"))
+            continue
+        path = Path(entry.path)
+        if _is_reparse_or_link(metadata) or not stat.S_ISDIR(metadata.st_mode) or not _tree_is_plain(path):
+            # Never traverse or delete through a link: a manual review decides.
+            items.append(_recovery_item(kind, entry.name, "manual_review_required"))
+            continue
+        if not apply:
+            items.append(_recovery_item(kind, entry.name, "would_remove"))
+            continue
+        try:
+            _remove_abandoned_tree(path)
+        except OSError:
+            _write_invalid_marker(path, "INVALID_STAGING")
+            items.append(_recovery_item(kind, entry.name, "cleanup_failed"))
+            continue
+        items.append(_recovery_item(kind, entry.name, "removed"))
+    return items
+
+
+def _recover_claimed_preparations(root: Path, provenance: Path, *, apply: bool) -> list[dict[str, str]]:
+    items = []
+    for path in sorted(provenance.glob(f"{CONSUMPTION_RECORD_PREFIX}*.json")):
+        preparation_id = path.name[len(CONSUMPTION_RECORD_PREFIX):-len(".json")]
+        try:
+            if _is_reparse_or_link(path.lstat()) or not HEX32.fullmatch(preparation_id):
+                raise ValueError
+            raw = _read_preparation_json(path, PROVENANCE_RECORD_MAX_BYTES)
+            manifest_hash = raw.get("manifest_sha256")
+            if not isinstance(manifest_hash, str) or not HEX64.fullmatch(manifest_hash):
+                raise ValueError
+            record = _validate_consumption_record(
+                raw, preparation_id=preparation_id, manifest_sha256=manifest_hash,
+            )
+        except (OSError, ValueError):
+            items.append(_recovery_item("consumption_record", path.name, "manual_review_required"))
+            continue
+        if record["status"] != "CLAIMED":
+            continue
+        if not apply:
+            items.append(_recovery_item("consumption_record", path.name, "would_mark_failed"))
+        else:
+            # CLAIMED only ever moves to FAILED here: the package stays spent
+            # and a new Prepare is required to run again.
+            try:
+                _set_consumption_status(path, record, "FAILED")
+            except Exception:
+                items.append(_recovery_item("consumption_record", path.name, "update_failed"))
+            else:
+                items.append(_recovery_item("consumption_record", path.name, "marked_failed"))
+        output = root / record["output_name"]
+        if os.path.lexists(output):
+            # A crash between publish and CONSUMED leaves an unverified output.
+            # It can never be finalized (the claim is not CONSUMED); it is
+            # marked and kept for review rather than deleted.
+            if apply:
+                try:
+                    plain = not _is_reparse_or_link(output.lstat()) and output.is_dir()
+                except OSError:
+                    plain = False
+                if plain:
+                    _write_invalid_marker(output, "INVALID_OUTPUT")
+            items.append(_recovery_item("unverified_output", record["output_name"], "manual_review_required"))
+    return items
+
+
+def _recover_running_provenance(root: Path, provenance: Path, *, apply: bool) -> list[dict[str, str]]:
+    items = []
+    for path in sorted(provenance.glob(f"{RUN_RECORD_PREFIX}*.json")):
+        attempt_id = path.name[len(RUN_RECORD_PREFIX):-len(".json")]
+        try:
+            if _is_reparse_or_link(path.lstat()) or not HEX32.fullmatch(attempt_id):
+                raise ValueError
+            record = _read_preparation_json(path, PROVENANCE_RECORD_MAX_BYTES)
+        except (OSError, ValueError):
+            items.append(_recovery_item("operation_record", path.name, "manual_review_required"))
+            continue
+        if record.get("status") != "running":
+            continue
+        if record.get("attempt_id") != attempt_id:
+            items.append(_recovery_item("operation_record", path.name, "manual_review_required"))
+            continue
+        if not apply:
+            items.append(_recovery_item("operation_record", path.name, "would_mark_failed"))
+            continue
+        try:
+            _write_provenance_record(
+                dict(record, status="failed", error_category="interrupted_operation"),
+                restricted_root=root, record_path=path,
+            )
+        except Exception:
+            items.append(_recovery_item("operation_record", path.name, "update_failed"))
+        else:
+            items.append(_recovery_item("operation_record", path.name, "marked_failed"))
+    return items
+
+
+RECOVERY_FAILURE_OUTCOMES = frozenset({"manual_review_required", "cleanup_failed", "update_failed"})
+
+
+def _recover_interrupted(restricted_root: Path | None, *, apply: bool) -> dict[str, Any]:
+    """Find and, when ``apply`` is set, retire work left by an ended process.
+
+    Nothing is examined or changed unless the restricted-root operation lock
+    can be taken, which proves that no run, finalize or recovery is alive.
+    Order matters for a recovery that is itself interrupted: claims are
+    retired before any directory is removed, and every step is idempotent.
+    """
+    selected_root = _selected_restricted_root(restricted_root)
+    root = _resolve_under_root(selected_root, selected_root.parent, must_exist=True)
+    provenance = _resolve_under_root(root / "Provenance", root, must_exist=True)
+    try:
+        lock = _operation_lock(root)
+        lock.__enter__()
+    except _OperationBusyError:
+        return {"status": "active_operation", "applied": False, "items": []}
+    try:
+        items = (
+            _recover_claimed_preparations(root, provenance, apply=apply)
+            + _recover_running_provenance(root, provenance, apply=apply)
+            + _recover_abandoned_directories(root, apply=apply)
+        )
+        needs_review = any(item["outcome"] in RECOVERY_FAILURE_OUTCOMES for item in items)
+        if not items:
+            status = "clean"
+        elif needs_review:
+            status = "requires_manual_review"
+        else:
+            status = "recovered" if apply else "recovery_available"
+        report = {"status": status, "applied": apply, "items": items}
+        if apply and items:
+            recovery_id = uuid.uuid4().hex
+            record = {
+                "schema_version": 1,
+                "recovery_id": recovery_id,
+                "generated_at_utc": _utc_now(),
+                "status": status,
+                "items": items,
+            }
+            record_path = _resolve_under_root(
+                provenance / f"{RECOVERY_RECORD_PREFIX}{recovery_id}.json", root, must_exist=False,
+            )
+            try:
+                _write_json_atomic(record_path, record)
+            except OSError:
+                report["status"] = "requires_manual_review"
+                report["record_write_failed"] = True
+            else:
+                report["recovery_record"] = record_path.name
+        return report
+    finally:
+        lock.__exit__(None, None, None)
+
+
+@_safe_api_errors
+def inspect_interrupted_operations(restricted_root: Path | None = None) -> dict[str, Any]:
+    """Report abandoned claims, running records and work directories; change nothing."""
+    return _recover_interrupted(restricted_root, apply=False)
+
+
+@_safe_api_errors
+def recover_interrupted_operations(restricted_root: Path | None = None) -> dict[str, Any]:
+    """Retire work left by a process that ended inside a run or finalize.
+
+    CLAIMED packages become FAILED (never READY), running records become
+    failed with ``interrupted_operation``, and plain snapshot and staging
+    directories are removed. Anything that is not provably safe to change is
+    reported as ``manual_review_required`` and left untouched.
+    """
+    return _recover_interrupted(restricted_root, apply=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2200,8 +2504,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--block-id-file",
         type=Path,
-        required=True,
-        help="UTF-8 file with one block ID per line; relative paths use the current working directory and must resolve inside the selected Restricted area.",
+        default=None,
+        help="UTF-8 file with one block ID per line; relative paths use the current working directory and must resolve inside the selected Restricted area. Required for a run.",
     )
     parser.add_argument(
         "--output",
@@ -2210,7 +2514,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Experiment output directory; relative paths use the current working directory and must resolve inside Restricted.",
     )
     parser.add_argument("--store-raw-responses", action="store_true", help="Persist raw model replies in the ACL-restricted archive.")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument(
+        "--inspect-interrupted", action="store_true",
+        help="Report work left by an ended run or finalize; change nothing.",
+    )
+    recovery.add_argument(
+        "--recover-interrupted", action="store_true",
+        help="Retire work left by an ended run or finalize. Refused while any operation is active.",
+    )
     args = parser.parse_args(argv)
+    recovery_mode = args.inspect_interrupted or args.recover_interrupted
+    if recovery_mode and (args.block_id_file is not None or args.output is not None or args.store_raw_responses):
+        parser.error("recovery options cannot be combined with run options")
+    if not recovery_mode and args.block_id_file is None:
+        parser.error("--block-id-file is required for a run")
     try:
         evaluation_root = _resolve_evaluation_root(args.evaluation_root)
     except Exception as exc:
@@ -2219,6 +2537,22 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if recovery_mode:
+        operation = recover_interrupted_operations if args.recover_interrupted else inspect_interrupted_operations
+        try:
+            report = operation(evaluation_root / "Restricted")
+        except Exception as exc:
+            print(f"Token-limit recovery stopped: {type(exc).__name__}; details omitted.", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        if report["status"] == "active_operation":
+            print("Token-limit recovery refused: operation_in_progress; nothing was changed.", file=sys.stderr)
+            return 3
+        if report["status"] == "requires_manual_review":
+            print("Token-limit recovery incomplete: manual review is required.", file=sys.stderr)
+            return 4
+        return 0
 
     restricted_root = evaluation_root / "Restricted"
     output_candidate = (

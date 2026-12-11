@@ -264,3 +264,28 @@ try {{
     with pytest.raises(ValueError) as error:
         experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
     assert str(error.value) == "Restricted ACL owner is not trusted."
+
+
+def test_real_acl_crash_is_recovered_and_replay_stays_blocked(ntfs_tmp_path, monkeypatch):
+    """A run that is really killed under real DACLs, then recovered."""
+    from tests.llm.test_token_limit_recovery import _assert_recovered, _start_child, _state
+
+    restricted = _build_package(ntfs_tmp_path)
+    child = _start_child(ntfs_tmp_path, restricted, "block", real_acl=True)
+    try:
+        assert experiment.recover_interrupted_operations(restricted)["status"] == "active_operation"
+    finally:
+        child.kill()
+        child.wait(timeout=60)
+    assert _state(restricted)["consumption"] == "CLAIMED"
+    # Snapshot and staging directories inherited the protected DACL and are
+    # still removable by the owning account.
+    _assert_recovered(restricted, experiment.recover_interrupted_operations(restricted))
+    # The real gate still accepts the package ACLs, and still refuses replay.
+    experiment._verify_windows_prepared_acl(restricted, PREPARATION_ID)
+    _install_synthetic_run(monkeypatch)
+    with pytest.raises(experiment.TokenLimitExperimentError) as error:
+        experiment.run_experiment(
+            restricted / "Inputs" / "block_ids.txt", restricted / "ntfs-replay", restricted_root=restricted,
+        )
+    assert error.value.category == "preparation_already_consumed"
