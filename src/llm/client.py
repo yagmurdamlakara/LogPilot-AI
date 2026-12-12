@@ -6,6 +6,7 @@ import re
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
@@ -15,6 +16,33 @@ from typing import Any
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$")
 _DONE_REASONS = frozenset({"stop", "length"})
 MAX_OLLAMA_RESPONSE_BYTES = 8 * 1024 * 1024
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+# Prompts carry log evidence: never hand them to a proxy from the environment
+# or the system settings, and never follow a redirect away from this machine.
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def _open_local(request: urllib.request.Request, *, timeout: float):
+    return _LOCAL_OPENER.open(request, timeout=timeout)
+
+
+def _require_loopback_url(base_url: str) -> str:
+    parts = urllib.parse.urlsplit(base_url)
+    if (
+        parts.scheme not in {"http", "https"}
+        or parts.hostname not in _LOOPBACK_HOSTS
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError("base_url must be an HTTP URL on this machine.")
+    return base_url.rstrip("/")
 
 
 def _safe_model_name(value: Any, fallback: Any = None) -> str | None:
@@ -222,7 +250,7 @@ class OllamaClient:
     ) -> None:
         if type(num_predict) is not int or num_predict < 1:
             raise ValueError("num_predict must be a positive integer.")
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _require_loopback_url(base_url)
         self.model = model
         self.timeout = timeout
         self.num_predict = num_predict
@@ -270,7 +298,7 @@ class OllamaClient:
         failure_kind: str | None = None
         http_status: int | None = None
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _open_local(request, timeout=self.timeout) as response:
                 envelope_bytes = response.read(MAX_OLLAMA_RESPONSE_BYTES + 1)
                 if len(envelope_bytes) > MAX_OLLAMA_RESPONSE_BYTES:
                     raise OllamaProtocolError(

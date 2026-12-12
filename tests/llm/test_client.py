@@ -53,7 +53,7 @@ def test_valid_ollama_envelope_returns_content_and_generation_metadata(monkeypat
         captured["timeout"] = timeout
         return FakeHTTPResponse(json.dumps(envelope()).encode("utf-8"))
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("src.llm.client._open_local", fake_urlopen)
     client = OllamaClient(timeout=19)
     response = client.generate_json_with_metadata(
         system_prompt="system",
@@ -81,7 +81,7 @@ def test_valid_ollama_envelope_returns_content_and_generation_metadata(monkeypat
 
 def test_done_reason_length_is_preserved(monkeypatch):
     monkeypatch.setattr(
-        "urllib.request.urlopen",
+        "src.llm.client._open_local",
         lambda *_args, **_kwargs: FakeHTTPResponse(
             json.dumps(envelope(done_reason="length")).encode("utf-8")
         ),
@@ -95,7 +95,7 @@ def test_done_reason_length_is_preserved(monkeypatch):
 def test_untrusted_response_model_and_done_reason_are_bounded_in_diagnostics(monkeypatch):
     secret = "PRIVATE PROMPT OR LOG CONTENT"
     monkeypatch.setattr(
-        "urllib.request.urlopen",
+        "src.llm.client._open_local",
         lambda *_args, **_kwargs: FakeHTTPResponse(
             json.dumps(envelope(model=secret, done_reason=secret)).encode("utf-8")
         ),
@@ -134,7 +134,7 @@ def test_num_predict_can_be_overridden_per_client_without_changing_default(monke
         bodies.append(json.loads(request.data))
         return FakeHTTPResponse(json.dumps(envelope()).encode("utf-8"))
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("src.llm.client._open_local", fake_urlopen)
     default_client = OllamaClient()
     experiment_client = OllamaClient(num_predict=1024)
     default_client.generate_json_with_metadata(system_prompt="s", user_prompt="u")
@@ -152,7 +152,7 @@ def test_num_predict_override_requires_positive_plain_integer(value):
 
 def test_legacy_generate_json_still_returns_only_content(monkeypatch):
     monkeypatch.setattr(
-        "urllib.request.urlopen",
+        "src.llm.client._open_local",
         lambda *_args, **_kwargs: FakeHTTPResponse(json.dumps(envelope()).encode("utf-8")),
     )
     content = OllamaClient().generate_json(system_prompt="s", user_prompt="u")
@@ -175,7 +175,7 @@ def test_http_timeout_and_connection_failures_are_distinct(monkeypatch):
             body,
         )
 
-    monkeypatch.setattr("urllib.request.urlopen", raise_http)
+    monkeypatch.setattr("src.llm.client._open_local", raise_http)
     with pytest.raises(OllamaHTTPError) as http_error:
         OllamaClient().generate_json_with_metadata(system_prompt="s", user_prompt="u")
     assert http_error.value.error_kind == "http"
@@ -195,7 +195,7 @@ def test_http_timeout_and_connection_failures_are_distinct(monkeypatch):
     assert http_error.value.__context__ is None
 
     monkeypatch.setattr(
-        "urllib.request.urlopen",
+        "src.llm.client._open_local",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError("slow response")),
     )
     with pytest.raises(OllamaTimeoutError) as timeout_error:
@@ -205,7 +205,7 @@ def test_http_timeout_and_connection_failures_are_distinct(monkeypatch):
     assert "slow response" not in str(timeout_error.value)
 
     monkeypatch.setattr(
-        "urllib.request.urlopen",
+        "src.llm.client._open_local",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             urllib.error.URLError(ConnectionRefusedError("connection refused"))
         ),
@@ -220,7 +220,7 @@ def test_http_timeout_and_connection_failures_are_distinct(monkeypatch):
 
 def test_invalid_outer_json_envelope_retains_parse_location(monkeypatch):
     monkeypatch.setattr(
-        "urllib.request.urlopen",
+        "src.llm.client._open_local",
         lambda *_args, **_kwargs: FakeHTTPResponse(b'{"message":{"content":"PRIVATE RESPONSE"}}\ntrailing'),
     )
     with pytest.raises(OllamaProtocolError) as error:
@@ -252,7 +252,7 @@ def test_large_http_error_body_is_never_read(monkeypatch):
 
     body = TrackingBody(b"x" * (8 * 1024 * 1024))
     monkeypatch.setattr(
-        "urllib.request.urlopen",
+        "src.llm.client._open_local",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             urllib.error.HTTPError("http://localhost/api/chat", 500, "error", {}, body)
         ),
@@ -269,7 +269,7 @@ def test_oversized_ollama_response_is_rejected_without_retaining_body(monkeypatc
     private_marker = b"PRIVATE_RESPONSE_MARKER"
     oversized = private_marker + (b"x" * MAX_OLLAMA_RESPONSE_BYTES)
     response = FakeHTTPResponse(oversized)
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: response)
+    monkeypatch.setattr("src.llm.client._open_local", lambda *_args, **_kwargs: response)
 
     with pytest.raises(OllamaProtocolError, match="size limit") as error:
         OllamaClient().generate_json_with_metadata(
@@ -283,3 +283,59 @@ def test_oversized_ollama_response_is_rejected_without_retaining_body(monkeypatc
     diagnostic = error.value.to_diagnostic_record()
     assert diagnostic["error_kind"] == "protocol"
     assert "raw_response" not in diagnostic
+
+
+# --- prompts stay on this machine -------------------------------------------
+
+def test_request_ignores_proxy_settings(monkeypatch):
+    import http.server
+    import threading
+
+    received = []
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{server.server_port}")
+        # Port 9 (discard): no Ollama is contacted whatever the outcome.
+        client = OllamaClient(base_url="http://localhost:9", timeout=10)
+        with pytest.raises((OllamaConnectionError, OllamaTimeoutError)) as error:
+            client.generate_json(system_prompt="s", user_prompt="SYNTHETIC-EVIDENCE")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert error.value.error_kind in {"connection", "timeout"}
+    assert received == []
+
+
+@pytest.mark.parametrize("base_url", [
+    "http://ollama.example:11434", "http://10.0.0.5:11434", "http://localhost.example:11434",
+    "http://user:secret@localhost:11434", "file:///C:/synthetic", "localhost:11434",
+])
+def test_client_rejects_a_base_url_off_this_machine(base_url):
+    with pytest.raises(ValueError, match="base_url"):
+        OllamaClient(base_url=base_url)
+
+
+@pytest.mark.parametrize("base_url", ["http://localhost:11434/", "http://127.0.0.1:11434", "http://[::1]:11434"])
+def test_client_accepts_loopback_base_urls(base_url):
+    assert OllamaClient(base_url=base_url).base_url == base_url.rstrip("/")
+
+
+def test_client_does_not_follow_redirects():
+    from src.llm import client as client_module
+
+    handler = client_module._NoRedirect()
+    assert handler.redirect_request(None, None, 302, "Found", {}, "http://elsewhere.example/") is None
