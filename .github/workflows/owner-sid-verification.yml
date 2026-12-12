@@ -59,4 +59,4 @@ jobs:
         run: >
           python .github/scripts/run_with_restore_privilege.py --
           "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass
-          -File .\.github\scripts\run_pester_3_4_0.ps1 -RequirePassedTests "rejects an untrusted owner"
+          -File .\.github\scripts\run_pester_3_4_0.ps1 -RequirePassedTests "rejects an untrusted owner" -MinimumMatches 2

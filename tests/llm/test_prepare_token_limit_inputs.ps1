@@ -175,6 +175,21 @@ Describe 'Token-limit restricted NTFS ACL policy (real DACLs)' {
         Assert-ThrowsWithMessage { Assert-ExpectedAcl -Path $path -Kind Directory } 'ACL_UNTRUSTED_OWNER'
     }
 
+    It 'rejects an untrusted owner on a file or skips when ownership cannot be reassigned' {
+        $directory = Join-Path $TestDrive 'acl-file-owner'
+        New-RestrictedDirectory -Path $directory
+        $file = Join-Path $directory 'synthetic.dat'
+        [IO.File]::WriteAllBytes($file, [byte[]](1))
+        # Valid before the change, so the owner is the only thing that differs.
+        Assert-ExpectedAcl -Path $file -Kind File
+        $item = Get-Item -LiteralPath $file
+        $acl = $item.GetAccessControl('Owner')
+        $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')))
+        try { $item.SetAccessControl($acl) }
+        catch { Set-TestInconclusive 'This account cannot assign a different owner (SeRestorePrivilege required).'; return }
+        Assert-ThrowsWithMessage { Assert-ExpectedAcl -Path $file -Kind File } 'ACL_UNTRUSTED_OWNER'
+    }
+
     It 'keeps the protected staging DACL when staging is published as Inputs' {
         $root = Join-Path $TestDrive 'acl-publish'
         New-RestrictedDirectory -Path $root

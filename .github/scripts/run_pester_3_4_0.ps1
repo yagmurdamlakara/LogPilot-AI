@@ -4,7 +4,9 @@ param(
     [string]$Path = 'tests\llm\test_prepare_token_limit_inputs.ps1',
     [string]$ResultFile = 'pester-results.xml',
     # Name fragments of tests that must end Passed (not Inconclusive) for this run to succeed.
-    [string[]]$RequirePassedTests = @()
+    [string[]]$RequirePassedTests = @(),
+    # How many tests each fragment must match; fewer fails, so a missing test cannot pass silently.
+    [int]$MinimumMatches = 1
 )
 $ErrorActionPreference = 'Stop'
 
@@ -39,7 +41,7 @@ if ($env:GITHUB_STEP_SUMMARY) {
 $notPassed = @()
 foreach ($fragment in $RequirePassedTests) {
     $matched = @($result.TestResult | Where-Object { $_.Name -like "*$fragment*" })
-    if ($matched.Count -eq 0 -or @($matched | Where-Object { $_.Result -ne 'Passed' }).Count -gt 0) { $notPassed += $fragment }
+    if ($matched.Count -lt [Math]::Max(1, $MinimumMatches) -or @($matched | Where-Object { $_.Result -ne 'Passed' }).Count -gt 0) { $notPassed += $fragment }
 }
 foreach ($fragment in $notPassed) { Write-Host "::error title=Required Pester test did not pass::$fragment" }
 if ($notPassed.Count -gt 0) { exit 1 }
