@@ -1,7 +1,13 @@
 """Unit tests for Ollama response metadata and transport error classification."""
+import http.server
 import io
 import json
+import os
+import subprocess
+import sys
+import threading
 import urllib.error
+from pathlib import Path
 
 import pytest
 
@@ -287,37 +293,81 @@ def test_oversized_ollama_response_is_rejected_without_retaining_body(monkeypatc
 
 # --- prompts stay on this machine -------------------------------------------
 
-def test_request_ignores_proxy_settings(monkeypatch):
-    import http.server
-    import threading
+def _serve(handler):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
 
+
+class _Recorder(http.server.BaseHTTPRequestHandler):
+    received: list = []
+
+    def do_GET(self):
+        self.received.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_POST = do_GET
+
+    def log_message(self, *_args):
+        pass
+
+
+def test_request_ignores_proxy_settings():
+    """The proxy is set before the client is imported, as in a real process."""
     received = []
+    proxy = _serve(type("Proxy", (_Recorder,), {"received": received}))
+    # Port 9 (discard): no Ollama is contacted whatever the outcome.
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1])\n"
+        "from src.llm.client import OllamaClient, OllamaError\n"
+        "try:\n"
+        "    OllamaClient(base_url='http://localhost:9', timeout=10)"
+        ".generate_json(system_prompt='s', user_prompt='SYNTHETIC-EVIDENCE')\n"
+        "except OllamaError as error:\n"
+        "    print(error.error_kind)\n"
+    )
+    env = {name: value for name, value in os.environ.items() if not name.lower().endswith("_proxy")}
+    env["HTTP_PROXY"] = f"http://127.0.0.1:{proxy.server_port}"
+    try:
+        child = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, str(Path(__file__).resolve().parents[2])],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+    assert received == []
+    assert child.stdout.strip() in {"connection", "timeout"}, child.stderr
 
-    class Proxy(http.server.BaseHTTPRequestHandler):
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_client_does_not_follow_redirects(status):
+    followed = []
+    target = _serve(type("Target", (_Recorder,), {"received": followed}))
+
+    class Redirector(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
-            received.append(self.path)
-            self.send_response(200)
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(status)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/elsewhere")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, *_args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    redirector = _serve(Redirector)
     try:
-        for name in ("no_proxy", "NO_PROXY"):
-            monkeypatch.delenv(name, raising=False)
-        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{server.server_port}")
-        # Port 9 (discard): no Ollama is contacted whatever the outcome.
-        client = OllamaClient(base_url="http://localhost:9", timeout=10)
-        with pytest.raises((OllamaConnectionError, OllamaTimeoutError)) as error:
+        client = OllamaClient(base_url=f"http://127.0.0.1:{redirector.server_port}", timeout=10)
+        with pytest.raises(OllamaHTTPError):
             client.generate_json(system_prompt="s", user_prompt="SYNTHETIC-EVIDENCE")
     finally:
-        server.shutdown()
-        server.server_close()
-    assert error.value.error_kind in {"connection", "timeout"}
-    assert received == []
+        for server in (redirector, target):
+            server.shutdown()
+            server.server_close()
+    assert followed == []
 
 
 @pytest.mark.parametrize("base_url", [
@@ -332,10 +382,3 @@ def test_client_rejects_a_base_url_off_this_machine(base_url):
 @pytest.mark.parametrize("base_url", ["http://localhost:11434/", "http://127.0.0.1:11434", "http://[::1]:11434"])
 def test_client_accepts_loopback_base_urls(base_url):
     assert OllamaClient(base_url=base_url).base_url == base_url.rstrip("/")
-
-
-def test_client_does_not_follow_redirects():
-    from src.llm import client as client_module
-
-    handler = client_module._NoRedirect()
-    assert handler.redirect_request(None, None, 302, "Found", {}, "http://elsewhere.example/") is None
