@@ -45,6 +45,8 @@ A lock-aware run that ended early leaves the following behind:
 
 A `CLAIMED` package already blocks replay, whether or not recovery has run.
 
+A run or finalize whose output is already recorded as complete is not undone when only the snapshot workspace cannot be removed afterwards (for example because another program holds a copy open). The output stays, the summary carries `cleanup_required: snapshot_workspace`, and the command prints a warning. Run `--recover-interrupted` to remove the leftover.
+
 ## Automatic recovery
 
 To inspect without changing anything:

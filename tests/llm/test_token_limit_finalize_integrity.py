@@ -642,3 +642,45 @@ def test_verifier_rejects_hard_linked_provenance_records(tmp_path, monkeypatch, 
     with pytest.raises(ValueError) as error:
         experiment.verify_finalized_output(derived, restricted_root=restricted)
     assert _rejection_reason(error) == expected
+
+
+# --- a failure after the commit point keeps the output -----------------------
+
+def _fail_snapshot_cleanup(monkeypatch):
+    real = experiment.tempfile.TemporaryDirectory
+
+    class HeldOpen(real):
+        def __exit__(self, *args):
+            super().__exit__(*args)
+            raise PermissionError("synthetic: a snapshot file is still held")
+
+    monkeypatch.setattr(experiment.tempfile, "TemporaryDirectory", HeldOpen)
+
+
+def test_run_output_survives_a_snapshot_cleanup_failure(tmp_path, monkeypatch):
+    with monkeypatch.context() as patch:
+        _fail_snapshot_cleanup(patch)
+        restricted, provenance, block_file, output, run_record_path = _complete_run(tmp_path, patch)
+    assert _run_record(run_record_path)["status"] == "complete"
+    assert json.loads(_consumption_path(restricted).read_text(encoding="utf-8"))["status"] == "CONSUMED"
+    assert (output / "experiment_report.md").is_file()
+
+
+def test_run_reports_the_leftover_snapshot_after_a_cleanup_failure(tmp_path, monkeypatch):
+    from tests.llm import test_token_limit_experiment as helpers
+
+    _evaluation, restricted, _inputs, _provenance, block_file = helpers._prepare_cli_inputs(tmp_path)
+    helpers._install_fake_inputs(monkeypatch, rows=[helpers._row()], baseline=helpers._baseline())
+    helpers._install_fake_analyzer(monkeypatch)
+    _fail_snapshot_cleanup(monkeypatch)
+    summary = experiment.run_experiment(block_file, restricted / "out", restricted_root=restricted)
+    assert summary["cleanup_required"] == "snapshot_workspace"
+
+
+def test_finalized_output_survives_a_snapshot_cleanup_failure(tmp_path, monkeypatch):
+    restricted, _provenance, block_file, output, _run_record_path = _complete_run(tmp_path, monkeypatch)
+    _fail_snapshot_cleanup(monkeypatch)
+    summary = experiment.finalize_existing_outputs(output, block_file, restricted_root=restricted)
+    assert summary["cleanup_required"] == "snapshot_workspace"
+    [derived] = _finalized_dirs(restricted)
+    assert experiment.verify_finalized_output(derived, restricted_root=restricted)["status"] == "verified"

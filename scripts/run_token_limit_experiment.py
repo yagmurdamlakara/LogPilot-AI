@@ -1770,6 +1770,10 @@ def _write_provenance_state(
         raise _ProvenanceUpdateError("Provenance state could not be updated.") from None
 
 
+SNAPSHOT_CLEANUP_WARNING = (
+    "Token-limit output was published, but its snapshot workspace could not be removed; "
+    "run --recover-interrupted."
+)
 ARTIFACT_SET_MISMATCH = "Output artifacts do not match their recorded manifest."
 ARTIFACT_READ_FAILURE = "Restricted JSON artifact is missing, oversized, or malformed."
 
@@ -2353,6 +2357,7 @@ def finalize_existing_outputs(
     staging_identity: tuple[int, int] | None = None
     published: Path | None = None
     published_identity: tuple[int, int] | None = None
+    committed = False
     operation_lock = ExitStack()
     try:
         operation_lock.enter_context(_operation_lock(selected_root))
@@ -2399,7 +2404,11 @@ def finalize_existing_outputs(
             _load_verified_artifacts(published, derived_manifest)
             record.update({"status": "complete", "error_category": None, "artifacts": derived_manifest})
             _write_provenance_state(record, restricted_root=selected_root, record_path=record_path)
+            committed = True
     except Exception as exc:
+        if committed:
+            # As in a run: keep the recorded output, report the leftover.
+            return dict(summary, cleanup_required="snapshot_workspace")
         cleanup_error: Exception | None = None
         if staging_claimed and staging is not None:
             try:
@@ -2693,6 +2702,10 @@ def _run_pipeline(
     output_path: Path | None = None
     consumption_path: Path | None = None
     consumption_record: dict[str, Any] | None = None
+    # Set once the output, its complete record and CONSUMED are all on disk.
+    # Nothing that fails after that point may undo them.
+    committed = False
+    summary: dict[str, Any] | None = None
     provenance_dir = restricted_root / "Provenance"
     operation_lock = ExitStack()
 
@@ -2776,7 +2789,15 @@ def _run_pipeline(
                 consumption_record = _set_consumption_status(consumption_path, consumption_record, "CONSUMED")
             except Exception:
                 raise _ProvenanceUpdateError("Preparation consumption could not be recorded.") from None
+            committed = True
     except Exception as exc:
+        if committed and summary is not None:
+            # Only releasing the locked snapshot can fail here. The published
+            # output stays; recovery removes the leftover snapshot directory.
+            return _PipelineOutcome(
+                0, summary=dict(summary, cleanup_required="snapshot_workspace"),
+                message=SNAPSHOT_CLEANUP_WARNING,
+            )
         cleanup_error: Exception | None = None
         if staging_output_claimed and staging_output is not None:
             try:
