@@ -20,6 +20,8 @@ from src.llm.analyzer import HDFSLogAnalyzer
 from src.llm.client import OllamaError
 from src.privacy import EvidenceRedactor, RedactedBlockEvidence
 
+# The model bundle is unpickled by joblib, which can execute code. Its location is
+# therefore fixed here and must never come from the browser (or any other request).
 DEFAULT_ARTIFACTS = ROOT / "model_artifacts" / "seed_11"
 UPLOAD_FINGERPRINT_CHUNK_SIZE = 8 * 1024 * 1024
 
@@ -40,8 +42,8 @@ _ANALYSIS_STATE_KEYS = (
 
 
 @st.cache_resource(show_spinner="LogPilot modeli yükleniyor...")
-def load_predictor(artifact_dir: str) -> LogPilotPredictor:
-    return LogPilotPredictor(artifact_dir)
+def load_predictor() -> LogPilotPredictor:
+    return LogPilotPredictor(DEFAULT_ARTIFACTS)
 
 
 @st.cache_resource(show_spinner="Yerel LLM analizcisi hazırlanıyor...")
@@ -364,7 +366,6 @@ def main() -> None:
 
     with st.sidebar:
         st.header("⚙️ Analiz ayarları")
-        artifact_dir = st.text_input("Model paketi dizini", value=str(DEFAULT_ARTIFACTS))
         st.caption("Aktif model: Seed 11 · Logistic Regression")
         st.caption("Karar eşiği model paketindeki doğrulanmış validation eşiğidir.")
         st.divider()
@@ -379,7 +380,7 @@ def main() -> None:
         st.caption("Tahmin sırasında Drain3 yeni event template öğrenmez.")
 
     try:
-        predictor = load_predictor(str(Path(artifact_dir).expanduser().resolve()))
+        predictor = load_predictor()
     except Exception as exc:
         _show_safe_model_load_error(exc)
         st.info("Gerekirse python -m scripts.export_inference_bundle komutuyla "
