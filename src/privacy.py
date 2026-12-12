@@ -68,11 +68,17 @@ _ABS_PATH = re.compile(r"(?<![\w])(?:/[A-Za-z0-9._~-]+){2,}(?:/[A-Za-z0-9._~-]+)
 _LEVEL = re.compile(r"^\s*\d{6}\s+\d{6}(?:\s+\d+)?\s+(?:INFO|WARN|ERROR|DEBUG|FATAL)\s+(?P<logger>[\w.$]+)")
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])")
 _WINDOWS_PATH = re.compile(r"(?i)(?<![\w])[A-Z]:\\(?:[^\\\s<>:\"|?*]+\\)*[^\\\s<>:\"|?*]*")
+_SECRET_NAME = r"(?:password|passwd|token|api[_-]?key|secret)"
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    # Also quoted keys (JSON) and prefixed names such as access_token.
-    r"(?i)(?<![A-Za-z0-9])(?:password|passwd|token|api[_-]?key|secret)[\"']?\s*[:=]\s*[^\s,;]+"
+    # The name may be prefixed (access_token, accessToken) and quoted or
+    # backslash-escaped (JSON inside a string). Also XML elements and options.
+    rf"(?i)(?:{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*[^\s,;]+"
+    rf"|<[\w:.-]*{_SECRET_NAME}>\s*[^<\s]"
+    rf"|(?<![\w-])--[\w-]*{_SECRET_NAME}\s+[^\s-])"
 )
-_UNC_PATH = re.compile(r"(?<!\\)\\{2,}[A-Za-z0-9._$-]+\\+[A-Za-z0-9._$-]+")
+# Server and share after a boundary. A one-character server name is left out so
+# that escaped text such as \\n\\t or \\d+\\. is not taken for a share.
+_UNC_PATH = re.compile(r"(?<![^\s\"'=(\[{,:<>])\\{2,}[\w$.-]{2,}\\+[\w$.-]+")
 _AUTH_HEADER = re.compile(r"(?i)\b(?:authorization\s*:\s*)?(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*")
 
 
@@ -92,6 +98,7 @@ class EvidenceRedactor:
 
     Limit: a host name without a dot (for example ``datanode17``) cannot be told
     apart from an ordinary word and is not redacted.
+    Likewise a share on a one-character server name is not treated as a UNC path.
     """
 
     def __init__(self) -> None:

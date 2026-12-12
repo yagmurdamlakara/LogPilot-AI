@@ -238,3 +238,34 @@ def test_longer_dotted_number_is_not_treated_as_an_address():
 def test_quoted_secrets_and_unc_paths_fail_closed(line):
     with pytest.raises(ValueError, match="outside the configured redactor coverage"):
         EvidenceRedactor().redact_batch({"blk_1": [line]}, source_order=("blk_1",))
+
+
+@pytest.mark.parametrize("line", [
+    "accessToken=synthetic",
+    "authToken: synthetic",
+    '{"clientSecret": "synthetic"}',
+    r'{\"password\": \"synthetic\"}',
+    "<password>synthetic</password>",
+    "tool --password synthetic",
+    "\\\\\u015fube\\share",
+    r"path=\\10.0.0.1\share",
+])
+def test_camel_case_escaped_and_non_ascii_secrets_fail_closed(line):
+    with pytest.raises(ValueError, match="outside the configured redactor coverage"):
+        EvidenceRedactor().redact_batch({"blk_1": [line]}, source_order=("blk_1",))
+
+
+@pytest.mark.parametrize("line", [
+    r"pattern \\d+\\.\\d+ did not match",
+    r"escaped newline \\n\\t done",
+    r"a\\bb",
+    "BlockTokenSecretManager: Updating block keys",
+    "block token is disabled",
+    "DelegationTokenSecretManager: token count 3",
+    "tokenizer=standard",
+    "usage: tool --password",
+    "081109 203518 143 INFO dfs.DataNode$DataXceiver: Receiving block blk_-1 src: /10.0.0.1:54106",
+])
+def test_ordinary_log_text_is_not_rejected(line):
+    [evidence] = EvidenceRedactor().redact_batch({"blk_1": [line]}, source_order=("blk_1",))
+    assert evidence.lines
