@@ -1,11 +1,16 @@
 name: Owner SID verification (manual)
 
-# Manual only. Shows whether the untrusted-owner rejection can be verified on
-# real NTFS on a disposable GitHub-hosted Windows VM. It runs the account as it
-# is: no privilege is enabled and no security policy is changed. Green means the
-# rule was verified; red means it was not verified (or failed).
+# Started on purpose only: by a push to the ci/owner-sid-verification branch, or
+# by hand once this file is on the default branch. Verifies the untrusted-owner
+# rejection on real NTFS on a disposable GitHub-hosted Windows VM. The runner
+# holds SeRestorePrivilege but has it disabled; it is enabled only in the test
+# process's own token. No security policy is changed. Green means the rule was
+# verified; red means it was not verified (or failed).
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - ci/owner-sid-verification
 
 permissions:
   contents: read
@@ -40,6 +45,7 @@ jobs:
 
       - name: Owner SID rejection (pytest, real NTFS)
         run: >
+          python .github/scripts/run_with_restore_privilege.py --
           python -m pytest -v -rA -p no:cacheprovider --junitxml=owner-sid-junit.xml
           "tests/llm/test_token_limit_ntfs_acl.py::test_real_probe_rejects_an_untrusted_owner_or_skips_without_privilege"
 
@@ -50,4 +56,7 @@ jobs:
       - name: Owner SID rejection (Pester 3.4.0, preparer)
         if: always()
         shell: powershell
-        run: .\.github\scripts\run_pester_3_4_0.ps1 -RequirePassedTests 'rejects an untrusted owner'
+        run: >
+          python .github/scripts/run_with_restore_privilege.py --
+          "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass
+          -File .\.github\scripts\run_pester_3_4_0.ps1 -RequirePassedTests "rejects an untrusted owner"
