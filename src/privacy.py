@@ -57,7 +57,9 @@ def _is_trusted_redacted_evidence(value: object) -> bool:
     )
 
 
-_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+# An address may end a sentence or follow "_"; only a longer dotted number or an
+# adjoining letter or digit means it is not an address.
+_IPV4 = re.compile(r"(?<![A-Za-z0-9])(?<!\d\.)(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9])(?!\.\d)")
 _IPV6 = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]{0,}(?![\w:])")
 _BLOCK_TOKEN = re.compile(r"(?<![A-Za-z0-9_])blk_-?\d+(?![A-Za-z0-9_])")
 _DOTTED = re.compile(r"(?<![\w.])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?![\w])")
@@ -67,8 +69,10 @@ _LEVEL = re.compile(r"^\s*\d{6}\s+\d{6}(?:\s+\d+)?\s+(?:INFO|WARN|ERROR|DEBUG|FA
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])")
 _WINDOWS_PATH = re.compile(r"(?i)(?<![\w])[A-Z]:\\(?:[^\\\s<>:\"|?*]+\\)*[^\\\s<>:\"|?*]*")
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?i)\b(?:password|passwd|token|api[_-]?key|secret)\s*[:=]\s*[^\s,;]+"
+    # Also quoted keys (JSON) and prefixed names such as access_token.
+    r"(?i)(?<![A-Za-z0-9])(?:password|passwd|token|api[_-]?key|secret)[\"']?\s*[:=]\s*[^\s,;]+"
 )
+_UNC_PATH = re.compile(r"(?<!\\)\\{2,}[A-Za-z0-9._$-]+\\+[A-Za-z0-9._$-]+")
 _AUTH_HEADER = re.compile(r"(?i)\b(?:authorization\s*:\s*)?(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*")
 
 
@@ -85,6 +89,9 @@ class EvidenceRedactor:
 
     After ``redact_batch`` the same instance can redact model-produced text using
     the batch's private alias tables. Callers should create one instance per batch.
+
+    Limit: a host name without a dot (for example ``datanode17``) cannot be told
+    apart from an ordinary word and is not redacted.
     """
 
     def __init__(self) -> None:
@@ -120,6 +127,7 @@ class EvidenceRedactor:
         if (
             _EMAIL.search(text)
             or _WINDOWS_PATH.search(text)
+            or _UNC_PATH.search(text)
             or _CREDENTIAL_ASSIGNMENT.search(text)
             or _AUTH_HEADER.search(text)
         ):
@@ -252,7 +260,14 @@ class EvidenceRedactor:
     def _redact_line(line: str, alias) -> str:
         text = str(line)
         text = _IPV4.sub(lambda m: alias("IP", m.group()) if _valid_ip(m.group()) else m.group(), text)
-        text = _IPV6.sub(lambda m: alias("IP", m.group()) if _valid_ip(m.group()) else m.group(), text)
+        def replace_ipv6(match: re.Match[str]) -> str:
+            # The pattern also takes a sentence-ending dot; keep it outside.
+            token = match.group().rstrip(".")
+            if not _valid_ip(token):
+                return match.group()
+            return alias("IP", token) + match.group()[len(token):]
+
+        text = _IPV6.sub(replace_ipv6, text)
         def replace_user(match: re.Match[str]) -> str:
             user = match.group("user")
             if re.fullmatch(r"USER_\d+", user):

@@ -204,3 +204,37 @@ def test_uncovered_sensitive_patterns_fail_closed(line):
     redactor.redact_batch({"blk_guard": ["safe"]}, source_order=("blk_guard",))
     with pytest.raises(ValueError, match="outside the configured redactor coverage"):
         redactor.redact_additional_texts((line,))
+
+
+# --- gaps found in the pre-merge audit --------------------------------------
+
+@pytest.mark.parametrize(("line", "address"), [
+    ("Connection reset by 10.251.43.21.", "10.251.43.21"),
+    ("host_10.251.43.21 is down", "10.251.43.21"),
+    ("peer 10.251.43.21_retry", "10.251.43.21"),
+    ("Connection reset by fe80::1ff:fe23:4567.", "fe80::1ff:fe23:4567"),
+])
+def test_address_next_to_punctuation_or_underscore_is_redacted(line, address):
+    [evidence] = EvidenceRedactor().redact_batch({"blk_1": [line]}, source_order=("blk_1",))
+    assert address not in evidence.lines[0]
+    assert "IP_001" in evidence.lines[0]
+
+
+def test_longer_dotted_number_is_not_treated_as_an_address():
+    [evidence] = EvidenceRedactor().redact_batch(
+        {"blk_1": ["build 1.2.3.4.5 ready"]}, source_order=("blk_1",),
+    )
+    assert "1.2.3.4.5" in evidence.lines[0]
+
+
+@pytest.mark.parametrize("line", [
+    '{"password": "synthetic-value"}',
+    "{'api_key': 'synthetic-value'}",
+    "access_token=synthetic-value",
+    "client_secret: synthetic-value",
+    r"reading \\fileserver\share\synthetic\x",
+    r'{"path": "\\\\fileserver\\share\\x"}',
+])
+def test_quoted_secrets_and_unc_paths_fail_closed(line):
+    with pytest.raises(ValueError, match="outside the configured redactor coverage"):
+        EvidenceRedactor().redact_batch({"blk_1": [line]}, source_order=("blk_1",))
