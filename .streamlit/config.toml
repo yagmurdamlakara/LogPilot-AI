@@ -1,4 +1,6 @@
 # Allow large HDFS log uploads (2 GiB).
 [server]
+# Listen on loopback only; the dashboard has no authentication.
+address = "127.0.0.1"
 maxUploadSize = 2048
 maxMessageSize = 2048

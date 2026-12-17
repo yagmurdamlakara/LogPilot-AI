@@ -115,6 +115,11 @@ and anomaly score remain unchanged. Start Ollama separately before requesting an
 explanation. If Ollama is unavailable, anomaly detection and the rest of the
 dashboard remain usable.
 
+The dashboard has no authentication, so `.streamlit/config.toml` binds it to
+`127.0.0.1`. Start it from the repository root so that this file is applied. The
+model bundle is always loaded from `model_artifacts/seed_11/`; the interface does
+not accept a model path, because loading a model file can execute code.
+
 Large uploads are enabled through `.streamlit/config.toml` (2 GiB limit). After
 Streamlit receives a file, the app stages it to a temporary disk file in 8 MiB
 chunks and reads log lines from disk. This avoids creating another full-size
