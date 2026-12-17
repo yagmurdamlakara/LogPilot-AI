@@ -63,22 +63,64 @@ _IPV4 = re.compile(r"(?<![A-Za-z0-9])(?<!\d\.)(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0
 _IPV6 = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]{0,}(?![\w:])")
 _BLOCK_TOKEN = re.compile(r"(?<![A-Za-z0-9_])blk_-?\d+(?![A-Za-z0-9_])")
 _DOTTED = re.compile(r"(?<![\w.])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?![\w])")
-_USER_PATH = re.compile(r"(?P<prefix>/user/)(?P<user>[^/\s,:;]+)")
-_ABS_PATH = re.compile(r"(?<![\w])(?:/[A-Za-z0-9._~-]+){2,}(?:/[A-Za-z0-9._~-]+)?")
+_USER_PATH = re.compile(r"(?P<prefix>/(?:user|home)/)(?P<user>[^/\s,:;]+)")
+# \w takes non-ASCII names too, and \u0300-\u036f their decomposed accents;
+# "=", "+" and "%" occur in partition directories.
+_ABS_PATH = re.compile(r"(?<![\w])(?:/[\w\u0300-\u036f.~=+%-]+){2,}")
+# NameNode audit fields. "via <name> (auth:" is the real user behind a proxy user.
+_AUDIT_USERS = re.compile(r"(?:(?<![A-Za-z0-9_])ugi=|\bvia (?=[^\s;()]+ \(auth:))(?P<names>[^\s;()]+)")
+_PERMISSION_OWNER = re.compile(
+    r"(?<![A-Za-z0-9_])perm=(?P<owner>[^\s:,;]+):(?P<group>[^\s:,;]+)(?=:[rwxsStT-]{9})"
+)
+# An address without a dot; "name@host" in general is left alone because Java
+# prints objects as "ClassName@hash".
+_LOCAL_ADDRESS = re.compile(r"(?i)(?<![\w.+-])(?P<user>[\w.+-]+)(?=@localhost(?![\w-])(?!\.\w))")
+# Names that carry no identity and keep their meaning.
+_PUBLIC_NAMES = frozenset({"supergroup", "null"})
 _LEVEL = re.compile(r"^\s*\d{6}\s+\d{6}(?:\s+\d+)?\s+(?:INFO|WARN|ERROR|DEBUG|FATAL)\s+(?P<logger>[\w.$]+)")
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])")
-_WINDOWS_PATH = re.compile(r"(?i)(?<![\w])[A-Z]:\\(?:[^\\\s<>:\"|?*]+\\)*[^\\\s<>:\"|?*]*")
-_SECRET_NAME = r"(?:password|passwd|token|api[_-]?key|secret)"
+# Also with forward slashes; "x://" is a URL scheme, not a drive.
+_WINDOWS_PATH = re.compile(r"(?i)(?<![\w])[A-Z]:(?:\\|/(?!/))[^\s<>:\"|?*]*")
+_SECRET_NAME = (
+    r"(?:password|passwd|pwd|token|credentials?|api[_-]?key|private[_-]?key"
+    r"|secret(?:[_-]?access[_-]?key)?)"
+)
 _CREDENTIAL_ASSIGNMENT = re.compile(
     # The name may be prefixed (access_token, accessToken) and quoted or
     # backslash-escaped (JSON inside a string). Also XML elements and options.
     rf"(?i)(?:{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*[^\s,;]+"
     rf"|<[\w:.-]*{_SECRET_NAME}>\s*[^<\s]"
-    rf"|(?<![\w-])--[\w-]*{_SECRET_NAME}\s+[^\s-])"
+    rf"|(?<![\w-])--[\w-]*{_SECRET_NAME}\s+[^\s-]"
+    # "password is <value>", but not a statement about the password.
+    r"|(?:password|passwd)\s+is\s+(?!(?:not|required|missing|empty|incorrect|invalid"
+    r"|wrong|disabled|enabled|expired|set|unset|null)\b)\S)"
 )
 # Server and share after a boundary. A one-character server name is left out so
 # that escaped text such as \\n\\t or \\d+\\. is not taken for a share.
 _UNC_PATH = re.compile(r"(?<![^\s\"'=(\[{,:<>])\\{2,}[\w$.-]{2,}\\+[\w$.-]+")
+# Dotted names that are not hosts: the NameNode event after "BLOCK*"/"DIR*"
+# and the source file of a Java stack frame.
+_HDFS_EVENT = re.compile(r"\b(?:BLOCK|DIR)\* (NameSystem\.[A-Za-z]+)(?![\w.-])")
+_STACK_SOURCE = re.compile(r"\bat\s+[\w.$<>]+\(([A-Za-z_$][\w$]*\.java):\d+\)")
+# Hadoop configuration keys. The suffixes are not top-level domains, so a key
+# of this shape is not a host name.
+_CONFIG_KEY = re.compile(
+    r"(?<![\w.@/-])(?:dfs|hadoop|fs|ipc|io|mapred|mapreduce|yarn)(?:\.[a-z0-9-]+)*"
+    r"\.(?:enable|enabled|interval|lifetime|timeout|size|replication|dir)(?![\w-])(?!\.\w)"
+)
+# Sentences that only name the scheme. The line must end right after them, so no
+# value can follow; a line that mentions "authorization" is never exempt.
+_AUTH_PROSE = re.compile(
+    r"(?i)\b(?:basic\s+authentication|basic\s+block\s+reports?)"
+    r"(?:\s+(?:is\s+|was\s+)?(?:enabled|disabled|required|failed|succeeded|not\s+supported))?"
+    r"\s*\.?\s*$"
+)
+# The shell working directory. Upper case and a known root only: "pwd=..." and
+# "PWD=<anything else>" are still treated as a password.
+_PWD_DIRECTORY = re.compile(
+    r"(?<![A-Za-z0-9_])(?:OLD)?PWD=(?=/(?:home|user|tmp|var|opt|usr|srv|mnt|data|hadoop)"
+    r"(?:/[\w.~-]+)*(?=$|[\s;,]))"
+)
 _AUTH_HEADER = re.compile(r"(?i)\b(?:authorization\s*:\s*)?(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*")
 
 
@@ -131,12 +173,16 @@ class EvidenceRedactor:
 
     @staticmethod
     def _reject_unsupported_sensitive_text(text: str) -> None:
+        # Each exemption removes only the harmless words from the text one
+        # check sees; every other check still sees the whole line.
+        assignment_text = _PWD_DIRECTORY.sub("", text)
+        header_text = text if "authorization" in text.lower() else _AUTH_PROSE.sub("", text)
         if (
             _EMAIL.search(text)
             or _WINDOWS_PATH.search(text)
             or _UNC_PATH.search(text)
-            or _CREDENTIAL_ASSIGNMENT.search(text)
-            or _AUTH_HEADER.search(text)
+            or _CREDENTIAL_ASSIGNMENT.search(assignment_text)
+            or _AUTH_HEADER.search(header_text)
         ):
             raise ValueError("Text contains a sensitive pattern outside the configured redactor coverage")
 
@@ -266,6 +312,21 @@ class EvidenceRedactor:
     @staticmethod
     def _redact_line(line: str, alias) -> str:
         text = str(line)
+
+        def user_alias(name: str) -> str:
+            if name in _PUBLIC_NAMES or re.fullmatch(r"USER_\d+", name):
+                return name
+            return alias("USER", name)
+
+        text = _AUDIT_USERS.sub(
+            lambda m: m.group()[: m.start("names") - m.start()]
+            + ",".join(user_alias(name) if name else name for name in m.group("names").split(",")),
+            text,
+        )
+        text = _PERMISSION_OWNER.sub(
+            lambda m: f"perm={user_alias(m.group('owner'))}:{user_alias(m.group('group'))}", text,
+        )
+        text = _LOCAL_ADDRESS.sub(lambda m: user_alias(m.group("user")), text)
         text = _IPV4.sub(lambda m: alias("IP", m.group()) if _valid_ip(m.group()) else m.group(), text)
         def replace_ipv6(match: re.Match[str]) -> str:
             # The pattern also takes a sentence-ending dot; keep it outside.
@@ -285,13 +346,13 @@ class EvidenceRedactor:
 
         def replace_path(match: re.Match[str]) -> str:
             parts = match.group().split("/")
-            if len(parts) > 2 and parts[1] == "user" and re.fullmatch(r"USER_\d+", parts[2]):
+            if len(parts) > 2 and parts[1] in ("user", "home") and re.fullmatch(r"USER_\d+", parts[2]):
                 tail = [
                     part if re.fullmatch(r"(?:BLOCK|IP|USER|PATHSEG|IDENTIFIER)_\d+", part)
                     else alias("PATHSEG", part) if part not in ("", ".", "..") else part
                     for part in parts[3:]
                 ]
-                return "/user/" + parts[2] + ("/" + "/".join(tail) if tail else "")
+                return f"/{parts[1]}/{parts[2]}" + ("/" + "/".join(tail) if tail else "")
             return "/" + "/".join(
                 part if re.fullmatch(r"(?:BLOCK|IP|USER|PATHSEG|IDENTIFIER)_\d+", part)
                 else alias("PATHSEG", part) if part not in ("", ".", "..") else part
@@ -310,6 +371,10 @@ class EvidenceRedactor:
                 protected.append((header.start("logger"), header.end("logger")))
         protected.extend(m.span(1) for m in re.finditer(r"\bat\s+([\w.$]+)\([^)]*\)", text))
         protected.extend(m.span() for m in re.finditer(r"\b(?:org\.apache|org\.slf4j|java|javax|com\.sun|sun|org\.codehaus|org\.eclipse)(?:\.[\w$]+)+", text))
+
+        for pattern in (_HDFS_EVENT, _STACK_SOURCE):
+            protected.extend(m.span(1) for m in pattern.finditer(text))
+        protected.extend(m.span() for m in _CONFIG_KEY.finditer(text))
 
         def replace_dotted(match: re.Match[str]) -> str:
             token = match.group()
