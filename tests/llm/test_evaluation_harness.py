@@ -1,6 +1,8 @@
 """Offline tests for the LLM quality evaluation harness."""
 from pathlib import Path
 
+import pytest
+
 from tests.llm.evaluation.evaluate_llm import (
     evaluate_scenario,
     load_scenarios,
@@ -18,7 +20,8 @@ class FakeAnalyzer:
         self.confidence = confidence
         self.prediction_override = prediction_override
 
-    def explain_block(self, *, block_id, prediction, anomaly_score, log_lines):
+    def explain_redacted_block(self, *, evidence, prediction, anomaly_score):
+        self.evidence = evidence
         return {
             "confidence": self.confidence,
             "classifier_prediction": (
@@ -26,11 +29,11 @@ class FakeAnalyzer:
                 else self.prediction_override
             ),
             "classifier_anomaly_score": float(anomaly_score),
-            "block_id": block_id,
-            "evidence": [log_lines[0]],
-            "summary": "Sentetik senaryo açıklaması.",
-            "possible_causes": [],
-            "recommendations": [],
+            "block_id": evidence.public_block_id,
+            "evidence": [evidence.lines[0]],
+            "summary": "Saw blk_private_eval at 10.20.30.40, dn.example.net, /user/alice/data; PRIVATE EVAL TEXT",
+            "possible_causes": ["Contact 10.20.30.40 at dn.example.net"],
+            "recommendations": ["Inspect /user/alice/data"],
             "limitations": ["Bu test sahte analyzer kullanır."],
         }
 
@@ -76,8 +79,8 @@ def test_evaluation_flags_classifier_output_mutation():
 
 def test_batch_evaluation_continues_after_a_scenario_error():
     class FailingAnalyzer:
-        def explain_block(self, **kwargs):
-            raise RuntimeError("simulated local model failure")
+        def explain_redacted_block(self, **kwargs):
+            raise RuntimeError("PRIVATE_EXCEPTION_DETAILS")
 
     scenarios = load_scenarios(SCENARIOS_PATH)[:2]
     report = run_evaluation(scenarios, analyzer=FailingAnalyzer())
@@ -86,3 +89,108 @@ def test_batch_evaluation_continues_after_a_scenario_error():
     assert report["completed_count"] == 0
     assert report["error_count"] == 2
     assert all(item["status"] == "error" for item in report["results"])
+    assert all(item["error"] == "Scenario failed; details omitted." for item in report["results"])
+    assert all("PRIVATE_EXCEPTION_DETAILS" not in item["error"] for item in report["results"])
+
+
+def test_batch_diagnostic_summary_excludes_raw_model_content():
+    from src.llm.schemas import ExplanationValidationError
+
+    class DiagnosticFailingAnalyzer:
+        def explain_redacted_block(self, **_kwargs):
+            exc = ExplanationValidationError(
+                "bad json", stage="json_parse", error_type="JSONDecodeError",
+                json_error_line=3, json_error_column=7, json_error_position=19,
+            )
+            exc.diagnostic_record = {
+                "attempt_id": "attempt-batch",
+                "block_id": "blk_batch",
+                "model": "qwen3:4b",
+                "status": "error",
+                "error_kind": "json_parse",
+                "error_type": "JSONDecodeError",
+                "error_message": "bad json",
+                "json_error_line": 3,
+                "json_error_column": 7,
+                "json_error_position": 19,
+                "raw_response": "private raw response",
+            }
+            raise exc
+
+    scenario = load_scenarios(SCENARIOS_PATH)[0]
+    result = evaluate_scenario(DiagnosticFailingAnalyzer(), scenario)
+    diagnostic = result["diagnostic_summary"]
+    assert diagnostic["attempt_id"] == "attempt-batch"
+    assert diagnostic["json_error_line"] == 3
+    assert "raw_response" not in diagnostic
+    assert "block_id" not in diagnostic
+    assert "error_message" not in diagnostic
+    assert result["error"] == "Scenario failed; details omitted."
+
+
+def test_run_evaluation_forwards_opt_in_diagnostics_sink(monkeypatch):
+    captured = []
+
+    class SinkAwareAnalyzer(FakeAnalyzer):
+        def __init__(self, *, diagnostics_sink=None):
+            super().__init__()
+            self.diagnostics_sink = diagnostics_sink
+
+        def explain_redacted_block(self, *, evidence, prediction, anomaly_score):
+            if self.diagnostics_sink:
+                self.diagnostics_sink({
+                    "attempt_id": "batch-attempt", "status": "success",
+                    "model": "qwen3:4b",
+                })
+            return super().explain_redacted_block(
+                evidence=evidence, prediction=prediction,
+                anomaly_score=anomaly_score,
+            )
+
+    monkeypatch.setattr("tests.llm.evaluation.evaluate_llm.HDFSLogAnalyzer", SinkAwareAnalyzer)
+    report = run_evaluation(
+        load_scenarios(SCENARIOS_PATH)[:1], diagnostics_sink=captured.append
+    )
+    assert report["completed_count"] == 1
+    assert captured == [{
+        "attempt_id": "batch-attempt", "status": "success",
+        "model": "qwen3:4b",
+    }]
+
+
+def test_evaluation_redacts_block_id_and_log_evidence_before_analyzer():
+    scenario = dict(load_scenarios(SCENARIOS_PATH)[0])
+    scenario["block_id"] = "blk_private_eval"
+    scenario["log_lines"] = [
+        "ERROR blk_private_eval from 10.20.30.40 /user/alice/data at dn.example.net"
+    ]
+    analyzer = FakeAnalyzer()
+
+    result = evaluate_scenario(analyzer, scenario)
+
+    assert result["status"] == "completed"
+    assert analyzer.evidence.public_block_id == "BLOCK_001"
+    assert result["evidence"] == [analyzer.evidence.lines[0]]
+    assert result["privacy_redaction_applied"] is True
+    serialized = str(result) + str(analyzer.evidence.lines)
+    for secret in ("blk_private_eval", "10.20.30.40", "/user/alice", "dn.example.net"):
+        assert secret not in serialized
+
+
+def test_batch_redaction_failure_prevents_any_analyzer_calls(monkeypatch):
+    class FailingRedactor:
+        def redact_batch(self, *_args, **_kwargs):
+            raise ValueError("redaction failed")
+
+    class CountingAnalyzer:
+        def __init__(self):
+            self.calls = 0
+
+        def explain_redacted_block(self, **_kwargs):
+            self.calls += 1
+
+    analyzer = CountingAnalyzer()
+    monkeypatch.setattr("tests.llm.evaluation.evaluate_llm.EvidenceRedactor", FailingRedactor)
+    with pytest.raises(ValueError, match="redaction failed"):
+        run_evaluation(load_scenarios(SCENARIOS_PATH)[:1], analyzer=analyzer)
+    assert analyzer.calls == 0

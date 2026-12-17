@@ -46,3 +46,15 @@ data/samples/*
 # OS
 .DS_Store
 Thumbs.db
+# Strict temporal run telemetry
+/experiments/strict_temporal_train_only/batch_20261123T062337Z_resource_monitor.csv
+/experiments/strict_temporal_train_only/batch_20261123T062337Z_resource_monitor_normalized.csv
+/experiments/strict_temporal_train_only/batch_20261123T062337Z_resource_monitor_summary.json
+/experiments/strict_temporal_train_only/resource_monitor.csv
+/experiments/strict_temporal_train_only/resource_monitor_summary.json
+/experiments/strict_temporal_train_only/resource_usage_by_seed.json
+
+# Restricted per-block evaluation artifacts
+/reports/llm_evaluation/latest.json
+/reports/temporal_host_evaluation/split_audit/block_lifecycle_summary.csv
+/reports/week3_llm_evaluation/retry_failed_blocks/token_limit_experiment/experiment_summary.json

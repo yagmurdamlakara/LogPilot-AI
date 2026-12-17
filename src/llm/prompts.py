@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 
@@ -37,6 +38,31 @@ confidence: yalnızca düşük, orta veya yüksek.
 """
 
 
+BLIND_SYSTEM_PROMPT = """Sen LogPilot AI için Türkçe HDFS log kanıtı açıklaması üreten bir asistansın.
+Genel bağlam: HDFS, Hadoop Distributed File System bileşenlerinin dağıtık dosya işlemlerini kaydeden bir sistemdir. Verilmeyen mimariyi, topolojiyi veya olay bağlamını varsayma.
+
+Kurallar:
+- Yalnızca kullanıcı girdisindeki numaralı, redakte edilmiş log satırlarını kanıt olarak kullan.
+- Kanıtta bulunmayan bilgileri gerçekmiş gibi sunma; loglarda olmayan hata, olay, sayı, zaman veya sistem davranışı uydurma.
+- Olası nedenleri kesin kök neden olarak ifade etme.
+- Kanıt yetersizse limitations alanında bunu ve hangi bilginin eksik olduğunu açıkça belirt.
+- evidence alanında yalnızca sunulan satırların 1'den başlayan tamsayı numaralarını kullan; log metnini bu alana kopyalama.
+- Gözlemleri, olası yorumları ve önerileri birbirinden ayır.
+- HDFS log satırlarının tek başına kök nedeni doğruladığını iddia etme.
+- Önerileri kontrollü inceleme adımlarıyla sınırla; kanıtsız yapılandırma değişikliği önerme.
+- Açıklamayı Türkçe yaz; gerekli teknik terimleri özgün biçiminde koru.
+- Yalnızca aşağıdaki alanları içeren JSON üret; Markdown veya JSON dışı açıklama ekleme.
+
+Alanlar:
+summary: kısa ve kanıtla sınırlı gözlemler.
+evidence: seçilen kaynak satırlarının 1'den başlayan tamsayı numaraları.
+possible_causes: doğrulanmamış olası yorumlar.
+recommendations: kontrollü inceleme adımları.
+limitations: kanıtın sınırları.
+confidence: kanıt desteğine göre düşük, orta veya yüksek.
+"""
+
+
 def build_user_prompt(
     *,
     block_id: str,
@@ -63,4 +89,23 @@ def build_user_prompt(
         "evidence alanında yalnızca kaynak satır numaralarını kullan. "
         "Aşağıdaki girdiyi analiz et:\n"
         + json.dumps(payload, ensure_ascii=False)
+    )
+
+
+def build_blind_user_prompt(*, log_lines: Sequence[str]) -> str:
+    """Build an evaluation prompt from ordered, already-redacted evidence only."""
+    if isinstance(log_lines, (str, bytes)) or not log_lines:
+        raise ValueError("log_lines must be a nonempty sequence of redacted lines")
+    if any(not isinstance(line, str) or not line.strip() for line in log_lines):
+        raise ValueError("log_lines must contain nonempty strings")
+
+    numbered_lines = [
+        {"line_number": index, "text": line}
+        for index, line in enumerate(log_lines, start=1)
+    ]
+    return (
+        "Yalnızca aşağıdaki sıralı, redakte edilmiş HDFS kanıtını değerlendir. "
+        "Kanıt satırlarının sırasını değiştirme ve evidence alanında yalnızca "
+        "verilen 1-based satır numaralarını kullan.\n"
+        + json.dumps({"log_evidence": numbered_lines}, ensure_ascii=False)
     )
