@@ -76,8 +76,17 @@ python -m pytest tests -q -rs
 - The suite is meant to finish with no failures. `-rs` prints the reason for every skipped test.
 - Some tests depend on the machine and are skipped when it cannot support them: PowerShell 7 (`pwsh`) not installed, symbolic links that need elevated privileges, and NTFS owner changes that need `SeRestorePrivilege`. The GitHub Actions workflow `tests.yml` runs these Windows-specific tests on a Windows runner.
 - Five tests are **strict `xfail`**: known redaction limitations that are documented and not fixed (see "Known limitations"). A strict xfail turns into a failure if the limitation is fixed without updating the test, so it cannot silently change.
-- The PowerShell tests in `tests/llm/test_prepare_token_limit_inputs.ps1` use Pester 3.4.0 under Windows PowerShell 5.1 and run through `.github/scripts/run_pester_3_4_0.ps1`. That script installs Pester 3.4.0 for the current user if it is missing.
 - Run the tests from the repository root with `tests` as the target; the project suite lives under `tests/`. Which tests run can differ between a clean clone and a working copy that contains extra local files.
+
+### Pester tests (PowerShell, separate from pytest)
+
+`tests/llm/test_prepare_token_limit_inputs.ps1` is **not** a pytest file, so `python -m pytest` does not run it. It is a Pester 3.4.0 test file for `scripts/prepare_token_limit_inputs.ps1` and must run under Windows PowerShell 5.1. From the repository root:
+
+```powershell
+.\.github\scripts\run_pester_3_4_0.ps1
+```
+
+The runner refuses to start under any other PowerShell host. If Pester 3.4.0 is missing it installs that exact version for the current user, and it writes `pester-results.xml` to the current directory. In GitHub Actions the same script runs in the `windows-security` job of `tests.yml` (step "Pester 3.4.0 (Windows PowerShell 5.1)") and, with extra required-test arguments, in `owner-sid-verification.yml`.
 
 ## Full HDFS_v1 preprocessing (memory-bounded)
 
@@ -155,7 +164,7 @@ LLM explanations are optional. Without Ollama, anomaly detection and the rest of
    Invoke-RestMethod http://localhost:11434/api/tags
    ```
 
-The application is fixed to `http://localhost:11434` and the model `qwen3:4b` (300 s request timeout, 4096-token context, 512 generated tokens). The client accepts loopback addresses only, ignores proxy settings and does not follow redirects, so prompts never leave the machine.
+The application is fixed to `http://localhost:11434` and the model `qwen3:4b` (300 s request timeout, 4096-token context, 512 generated tokens). Safeguards in the client code: it accepts only a loopback base URL (`localhost`, `127.0.0.1` or `::1`), it does not use proxies configured in the environment or the system, and it does not follow HTTP redirects. These checks keep the application from sending prompts to a remote address, but they are not an absolute privacy guarantee on their own: they do not control what the local Ollama service, the operating system or other software on the machine does with the data, and they do not replace redaction (see below) or your own review.
 
 ## Run the Streamlit application
 
