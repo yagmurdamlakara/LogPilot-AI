@@ -286,6 +286,10 @@ def test_guard_is_what_rejects(guard, line, monkeypatch):
     ("_ABS_PATH", "open /srv/private-name", "private-name"),
     ("_BLOCK_TOKEN", "block blk_555", "blk_555"),
     ("_DOTTED", "host dn1.cluster.example", "dn1.cluster.example"),
+    ("_OWNER_FIELD", "owner=alice", "alice"),
+    ("_JSON_UGI", '{"ugi":"alice"}', "alice"),
+    ("_REMOTE_COMMAND", "ssh alice@datanode17", "alice"),
+    ("_REMOTE_LOGIN", "ssh alice@datanode17", "alice"),
 ])
 def test_guard_is_what_aliases(guard, line, raw, monkeypatch):
     assert raw not in redact(line)[0]
@@ -395,9 +399,6 @@ def test_known_false_positive(line, kept):
 # --- known defects, not fixed: false negatives -------------------------------
 
 @pytest.mark.parametrize("line", [
-    pytest.param(f"owner={SECRET}", marks=known_defect("free-form owner field"), id="owner_field"),
-    pytest.param(f"ssh {SECRET}@datanode17", marks=known_defect("dotless host looks like a Java object"), id="user_at_host"),
-    pytest.param(f'{{"ugi":"{SECRET}"}}', marks=known_defect("JSON audit field"), id="json_ugi"),
     pytest.param(f"open /{SECRET}", marks=known_defect("single path segment"), id="single_segment"),
     pytest.param(f"open /srv/My {SECRET}/part", marks=known_defect("space in a path"), id="space_in_path"),
 ])
@@ -425,6 +426,24 @@ IDENTITY = {
     "composed_segment": ("open /srv/data/\u015eube/part", "open /PATHSEG_001/PATHSEG_002/PATHSEG_003/PATHSEG_004"),
     "decomposed_user": ("open /user/S\u0327ube/x", "open /user/USER_001/PATHSEG_001"),
     "partition_segment": ("open /data/date=2024/part", "open /PATHSEG_001/PATHSEG_002/PATHSEG_003"),
+    "owner_field": ("owner=alice cmd=open", "owner=USER_001 cmd=open"),
+    "owner_field_in_text": ("setOwner failed, owner=alice.smith, retry", "setOwner failed, owner=USER_001, retry"),
+    "owner_before_full_stop": ("the owner=alice. Next", "the owner=USER_001. Next"),
+    "owner_null": ("owner=null", "owner=null"),
+    "owner_null_before_full_stop": ("owner=null.", "owner=null."),
+    "owner_supergroup": ("owner=supergroup", "owner=supergroup"),
+    "owner_already_aliased": ("owner=USER_001", "owner=USER_001"),
+    "json_ugi": ('{"ugi":"alice"}', '{"ugi":"USER_001"}'),
+    "json_ugi_spaced": ('{"cmd": "open", "ugi" : "alice"}', '{"cmd": "open", "ugi" : "USER_001"}'),
+    "json_ugi_groups": ('{"ugi":"alice,staff,supergroup"}', '{"ugi":"USER_001,USER_002,supergroup"}'),
+    "json_ugi_escaped": (json.dumps(json.dumps({"ugi": "alice"})), json.dumps(json.dumps({"ugi": "USER_001"}))),
+    "ssh_login": ("ssh alice@datanode17", "ssh USER_001@datanode17"),
+    "ssh_login_with_options": ("run ssh -p 22 -i key alice@datanode17 uptime", "run ssh -p 22 -i key USER_001@datanode17 uptime"),
+    "scp_both_ends": ("scp alice@dn1:file bob@dn2:file", "scp USER_001@dn1:file USER_002@dn2:file"),
+    "sftp_login": ("sftp alice@datanode17", "sftp USER_001@datanode17"),
+    "rsync_login": ("rsync -av alice@datanode17:src dst", "rsync -av USER_001@datanode17:src dst"),
+    "ssh_url": ("ssh://alice@datanode17", "ssh://USER_001@datanode17"),
+    "ssh_login_to_ip": ("ssh alice@10.0.0.1", "ssh USER_001@IP_001"),
 }
 
 
@@ -458,6 +477,75 @@ def test_one_user_and_path_have_one_alias_in_every_form():
     assert redactor.redact_additional_texts([evidence.lines[2]]) == (evidence.lines[2],)
 
 
+IDENTITY_FORMS = (
+    f"ugi={SECRET} cmd=open",
+    f'{{"ugi":"{SECRET}"}}',
+    json.dumps(json.dumps({"ugi": SECRET})),
+    f"perm={SECRET}:supergroup:rw-r--r--",
+    f"owner={SECRET}",
+    f"ssh {SECRET}@datanode17",
+    f"/home/{SECRET}/data",
+)
+
+
+def test_one_user_has_one_alias_in_every_written_form():
+    redactor = EvidenceRedactor()
+    lines = redactor.redact_batch({SOURCE_ID: list(IDENTITY_FORMS)}, source_order=(SOURCE_ID,))[0].lines
+    assert SECRET not in "".join(lines)
+    assert lines[0] == "ugi=USER_001 cmd=open"
+    assert lines[1] == '{"ugi":"USER_001"}'
+    assert lines[2] == json.dumps(json.dumps({"ugi": "USER_001"}))
+    assert lines[3] == "perm=USER_001:supergroup:rw-r--r--"
+    assert lines[4] == "owner=USER_001"
+    assert lines[5] == "ssh USER_001@datanode17"
+    assert lines[6].startswith("/home/USER_001/")
+    # A second user does not take the first one's alias.
+    assert redactor.redact_additional_texts(["owner=bob"]) == ("owner=USER_002",)
+
+
+def test_model_answer_is_masked_with_the_alias_of_the_evidence():
+    redactor = EvidenceRedactor()
+    redactor.redact_batch({SOURCE_ID: [f"ugi={SECRET} cmd=open"]}, source_order=(SOURCE_ID,))
+    answer = {
+        "summary": f"The owner field says owner={SECRET}.",
+        "possible_causes": [f'The audit record {{"ugi":"{SECRET}"}} shows it.', f"Someone ran ssh {SECRET}@datanode17"],
+        "evidence": (f"owner={SECRET}", "no identity here"),
+        "confidence": 0.5,
+    }
+    safe, changed = redactor.redact_additional_value(answer)
+    assert SECRET not in json.dumps(safe)
+    assert safe["summary"] == "The owner field says owner=USER_001."
+    assert safe["possible_causes"] == [
+        'The audit record {"ugi":"USER_001"} shows it.',
+        "Someone ran ssh USER_001@datanode17",
+    ]
+    assert safe["evidence"] == ("owner=USER_001", "no identity here")
+    assert safe["confidence"] == 0.5 and changed == 4
+    assert redactor.redact_additional_texts([f"owner={SECRET}"]) == ("owner=USER_001",)
+
+
+def test_identity_forms_do_not_reach_the_llm_prompt():
+    prompts = []
+
+    class Client:
+        def generate_json_with_metadata(self, **request):
+            prompts.append(request["user_prompt"])
+            raise RuntimeError("stop before any response")
+
+        generate_json = generate_json_with_metadata
+
+    [evidence] = EvidenceRedactor().redact_batch(
+        {SOURCE_ID: [HEADER + "dfs.DataNode: " + form for form in IDENTITY_FORMS]},
+        source_order=(SOURCE_ID,),
+    )
+    with pytest.raises(Exception):
+        HDFSLogAnalyzer(client=Client()).explain_redacted_block(
+            evidence=evidence, prediction=1, anomaly_score=0.9,
+        )
+    assert prompts and SECRET not in prompts[0]
+    assert "owner=USER_001" in prompts[0] and "ssh USER_001@datanode17" in prompts[0]
+
+
 def test_decomposed_and_composed_spellings_are_masked_and_leave_no_tail():
     for name in ("S\u0327ube", "\u015eube", "Cagri\u0302x"):
         [masked] = redact(f"open /srv/data/{name}/part")
@@ -469,6 +557,18 @@ def test_decomposed_and_composed_spellings_are_masked_and_leave_no_tail():
     "object DFSClient@1a2b3c4d closed",
     "flags rw-r--r-- and value perm=755",
     "plugin=alpha cmd=open",
+    # Java object references are kept, also inside a connection command.
+    "org.apache.hadoop.Foo@5f6e7d8c created",
+    "ssh to DFSClient@1a2b3c4d failed",
+    "ssh failed; DFSClient@1a2b3c4d closed",
+    # "user@host" outside a connection command is not a login.
+    "mail alice@datanode17 notify",
+    "Thread@worker-3 started",
+    "ssh connection to datanode17 refused",
+    "co-owner=",
+    "plugin_owner=alpha",
+    "sshd restarted",
+    '{"user":"alice","cmd":"open"}',
 ])
 def test_look_alikes_are_left_alone(line):
     assert outcome(line) == line

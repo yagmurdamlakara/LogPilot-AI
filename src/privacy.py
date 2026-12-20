@@ -75,6 +75,21 @@ _PERMISSION_OWNER = re.compile(
 # An address without a dot; "name@host" in general is left alone because Java
 # prints objects as "ClassName@hash".
 _LOCAL_ADDRESS = re.compile(r"(?i)(?<![\w.+-])(?P<user>[\w.+-]+)(?=@localhost(?![\w-])(?!\.\w))")
+# The same audit user written as JSON ("ugi": "name"), plain or backslash-escaped.
+_JSON_UGI = re.compile(
+    r"(?i)(?P<prefix>(?<![A-Za-z0-9_])\\*[\"']ugi\\*[\"']\s*:\s*\\*[\"'])(?P<names>[^\s;()\"'\\]+)"
+)
+# A free-form owner field. The known constant values are kept by user_alias. A
+# dot inside the name belongs to it; a sentence-ending dot does not.
+_OWNER_FIELD = re.compile(
+    r"(?i)(?P<prefix>(?<![A-Za-z0-9_.-])owner=)(?P<name>[^\s,;:()\"'}\].]+(?:\.+[^\s,;:()\"'}\].]+)*)"
+)
+# A login in an explicit remote-connection command (ssh, scp, sftp, rsync or an
+# ssh:// or sftp:// URL), up to the end of that command. "user@host" in general is
+# left alone because Java prints objects as "ClassName@hash".
+_REMOTE_COMMAND = re.compile(r"(?i)(?<![\w.-])(?:ssh|scp|sftp|rsync)(?=\s|://)[^;|&\n]*")
+# A host made only of hex digits is a Java object hash, not a host.
+_REMOTE_LOGIN = re.compile(r"(?<![\w.+-])(?P<user>[\w.+-]+)(?=@(?![0-9A-Fa-f]+(?![\w.-]))[A-Za-z0-9])")
 # Names that carry no identity and keep their meaning.
 _PUBLIC_NAMES = frozenset({"supergroup", "null"})
 _LEVEL = re.compile(r"^\s*\d{6}\s+\d{6}(?:\s+\d+)?\s+(?:INFO|WARN|ERROR|DEBUG|FATAL)\s+(?P<logger>[\w.$]+)")
@@ -318,15 +333,23 @@ class EvidenceRedactor:
                 return name
             return alias("USER", name)
 
+        def alias_names(names: str) -> str:
+            return ",".join(user_alias(name) if name else name for name in names.split(","))
+
         text = _AUDIT_USERS.sub(
-            lambda m: m.group()[: m.start("names") - m.start()]
-            + ",".join(user_alias(name) if name else name for name in m.group("names").split(",")),
+            lambda m: m.group()[: m.start("names") - m.start()] + alias_names(m.group("names")),
             text,
         )
+        text = _JSON_UGI.sub(lambda m: m.group("prefix") + alias_names(m.group("names")), text)
         text = _PERMISSION_OWNER.sub(
             lambda m: f"perm={user_alias(m.group('owner'))}:{user_alias(m.group('group'))}", text,
         )
+        text = _OWNER_FIELD.sub(lambda m: m.group("prefix") + user_alias(m.group("name")), text)
         text = _LOCAL_ADDRESS.sub(lambda m: user_alias(m.group("user")), text)
+        text = _REMOTE_COMMAND.sub(
+            lambda command: _REMOTE_LOGIN.sub(lambda m: user_alias(m.group("user")), command.group()),
+            text,
+        )
         text = _IPV4.sub(lambda m: alias("IP", m.group()) if _valid_ip(m.group()) else m.group(), text)
         def replace_ipv6(match: re.Match[str]) -> str:
             # The pattern also takes a sentence-ending dot; keep it outside.
