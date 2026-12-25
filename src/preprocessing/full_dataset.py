@@ -11,6 +11,7 @@ import argparse
 import csv
 import sqlite3
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -177,7 +178,9 @@ def export_feature_matrix(
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(database) as connection:
+    # sqlite3's own context manager does not close the connection, and Windows
+    # cannot delete a database that is still open.
+    with closing(sqlite3.connect(database)) as connection:
         event_ids = [
             row[0]
             for row in connection.execute(
@@ -225,7 +228,7 @@ def export_event_templates(
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(database) as connection, output.open(
+    with closing(sqlite3.connect(database)) as connection, output.open(
         "w", newline="", encoding="utf-8"
     ) as csv_file:
         writer = csv.writer(csv_file)
