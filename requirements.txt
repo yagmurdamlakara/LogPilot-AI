@@ -14,8 +14,9 @@ joblib>=1.4
 
 # Visualization and web application
 matplotlib>=3.9
+altair>=5.0
 seaborn>=0.13
-streamlit>=1.40
+streamlit>=1.52
 
 # Testing
 pytest>=8.0
