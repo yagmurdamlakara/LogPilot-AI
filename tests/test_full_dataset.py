@@ -1,6 +1,11 @@
 import csv
+import sqlite3
+import sys
 from pathlib import Path
 
+import pytest
+
+from src.preprocessing import full_dataset
 from src.preprocessing.full_dataset import (
     export_event_templates,
     export_feature_matrix,
@@ -79,3 +84,38 @@ def test_streaming_pipeline_rejects_invalid_batch_size(tmp_path: Path):
         assert "batch_size" in str(error)
     else:
         raise AssertionError("Expected ValueError for batch_size=0")
+
+
+def test_cli_closes_every_connection_and_removes_the_work_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "HDFS.log"
+    source.write_text("081109 203518 INFO dfs: Receiving block blk_1\n", encoding="utf-8")
+    database = tmp_path / "work.sqlite3"
+    opened = []
+    real_connect = sqlite3.connect
+
+    def tracking_connect(*args, **kwargs):
+        opened.append(real_connect(*args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(full_dataset.sqlite3, "connect", tracking_connect)
+    monkeypatch.setattr(full_dataset, "TemplateMiner", FakeMiner)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "full_dataset", str(source),
+            "--output-matrix", str(tmp_path / "features.csv"),
+            "--output-templates", str(tmp_path / "templates.csv"),
+            "--work-db", str(database),
+        ],
+    )
+
+    full_dataset.main()
+
+    assert not database.exists()
+    assert len(opened) == 3
+    for connection in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
