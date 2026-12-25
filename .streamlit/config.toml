@@ -4,3 +4,24 @@
 address = "127.0.0.1"
 maxUploadSize = 2048
 maxMessageSize = 2048
+
+[browser]
+# Do not send Streamlit usage statistics to an outside server.
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+# Only fonts bundled with Streamlit are used, so the page requests no web font.
+[theme]
+base = "light"
+primaryColor = "#1F6F8B"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F2F6F8"
+textColor = "#13304A"
+borderColor = "#D3DEE5"
+redColor = "#B3401F"
+font = "sans-serif"
+codeFont = "monospace"
+baseRadius = "6px"
+showWidgetBorder = true

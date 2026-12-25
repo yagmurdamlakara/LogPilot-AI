@@ -172,11 +172,13 @@ The application is fixed to `http://localhost:11434` and the model `qwen3:4b` (3
 streamlit run src/app/streamlit_app.py
 ```
 
-Start it from the repository root so `.streamlit/config.toml` is applied. Open the local URL shown in the terminal, upload an HDFS `.log` or `.txt` file and select **Logları analiz et**. The interface then offers:
+Start it from the repository root so `.streamlit/config.toml` is applied. Open the local URL shown in the terminal and upload an HDFS `.log` or `.txt` file, then select **Logları analiz et**. Everything is on one page:
 
-- block-level anomaly scores with the decision threshold, and CSV downloads of the anomaly list and of all block results;
-- a **redacted** evidence view (up to 100 log lines) for a selected anomalous block;
-- an **LLM açıklama** tab that asks the local model for a structured explanation of one selected anomalous block: possible causes, supporting source lines, recommended checks, limitations and a conservative confidence level.
+- a summary line with the number of blocks and anomalies, the anomaly rate, and line counts;
+- on the left, the list of anomalous blocks with their scores and a search box for block IDs;
+- on the right, the selected block: its score, the decision threshold and its **redacted** log lines (up to 100). For files over 50 MB the lines are read when you select **Blok loglarını göster**;
+- a **Bu bloğu açıkla** button that asks the local model for a structured explanation of that block: possible causes, recommended checks, limitations and a conservative confidence level. The log lines the explanation relies on are highlighted in yellow;
+- at the bottom, a collapsed section with the score distribution and model information, CSV downloads of the anomalies and of all blocks, and **Sonuçları temizle**.
 
 The anomaly list and the CSV downloads show the original block IDs from the uploaded file. The evidence view and the LLM prompt use redacted aliases (below).
 
@@ -202,7 +204,7 @@ The 2 GiB value is a configured limit. Uploading a full-size (about 1.5 GB) log 
 - **Redacted evidence only:** the evidence is redacted *before* it reaches the model. Block IDs become `BLOCK_001`, IP addresses `IP_001`, user names `USER_001`, path segments `PATHSEG_001` and host or other dotted names `IDENTIFIER_001`. Recognized forms include `ugi=`, `perm=owner:group:...`, `owner=`, JSON `ugi` fields, `/user/<name>` and `/home/<name>` paths, `name@localhost`, and logins in `ssh`/`scp`/`sftp`/`rsync` commands.
 - **Consistent aliases:** within one explanation request, the same original value always gets the same alias, across lines and across forms (for example the same user in `ugi=`, `perm=` and `owner=`).
 - **Model output is redacted too:** the model's answer goes through the same alias table before it is shown or stored, so a value the model repeats is masked with the same alias.
-- **Fail-closed:** if a line contains something the redactor cannot handle safely (for example an e-mail address, a Windows or UNC path, a credential-like assignment such as `password=...`, or an `Authorization`/`Bearer`/`Basic` header), redaction stops with a generic error. No evidence is sent to the model and the interface shows a message that the raw evidence was not sent.
+- **Fail-closed:** if a line contains something the redactor cannot handle safely (for example an e-mail address, a Windows or UNC path, a credential-like assignment such as `password=...`, or an `Authorization`/`Bearer`/`Basic` header), redaction stops with a generic error. No evidence is sent to the model and the interface shows a generic message instead of the log lines.
 - **Trusted evidence only:** the application calls the analyzer through `explain_redacted_block`, which accepts only evidence objects created by the redactor and rejects anything else. (The lower-level `explain_block` method accepts lines as given and is not used by the application.)
 - **The LLM never changes the classifier result.** The prediction and anomaly score come from the Logistic Regression model and are displayed unchanged; the explanation is an optional layer on top.
 - Redaction is pattern-based and best effort. It is not a guarantee that no sensitive information remains (see "Known limitations").
