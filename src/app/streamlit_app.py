@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import sys
 import hashlib
+import html
 import io
+import re
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,8 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import altair as alt
 import pandas as pd
 import streamlit as st
+from PIL import Image
 
 from src.inference.predictor import LogPilotPredictor
 from src.llm.analyzer import HDFSLogAnalyzer
@@ -24,6 +28,15 @@ from src.privacy import EvidenceRedactor, RedactedBlockEvidence
 # therefore fixed here and must never come from the browser (or any other request).
 DEFAULT_ARTIFACTS = ROOT / "model_artifacts" / "seed_11"
 UPLOAD_FINGERPRINT_CHUNK_SIZE = 8 * 1024 * 1024
+# Evidence needs another pass over the file. Small files load it on selection;
+# larger ones wait for an explicit click.
+AUTO_EVIDENCE_MAX_BYTES = 50 * 1024 * 1024
+# Drawn locally: a ":material/..." icon would be fetched from Google's servers.
+PAGE_ICON = Image.new("RGB", (32, 32), "#1F6F8B")
+NORMAL_COLOR = "#A9C3CF"
+ANOMALY_COLOR = "#B3401F"
+CONFIDENCE_LABELS = {"düşük": "Düşük", "orta": "Orta", "yüksek": "Yüksek"}
+_WARNING_LEVEL = re.compile(r"\b(?:WARN|ERROR|FATAL)\b")
 
 _ANALYSIS_STATE_KEYS = (
     "logpilot_predictions",
@@ -284,148 +297,380 @@ def staged_upload(uploaded_file, *, chunk_size: int = 8 * 1024 * 1024):
 
 
 def inject_styles() -> None:
-    st.markdown(
+    st.html(
         """
         <style>
-        .block-container {padding-top:2.1rem;padding-bottom:3rem;max-width:1440px;}
-        .lp-eyebrow {color:#8B9BB4;font-size:.76rem;letter-spacing:.16em;
-                     font-weight:700;text-transform:uppercase;margin-bottom:.25rem;}
-        .lp-subtitle {color:#A7B0BF;font-size:1rem;margin-top:-.45rem;}
-        div[data-testid="stMetric"] {
-            background:rgba(128,140,160,.08);
-            border:1px solid rgba(128,140,160,.18);
-            padding:1rem 1.1rem;border-radius:12px;
-        }
-        div[data-testid="stMetricLabel"] p {font-size:.86rem;}
-        div[data-testid="stMetricValue"] {font-weight:700;}
-        div[data-testid="stFileUploader"] {
-            border:1px dashed rgba(128,150,180,.45);
-            border-radius:12px;padding:.35rem;
-        }
-        .lp-note {color:#98A2B3;font-size:.82rem;}
+        .block-container {max-width:1240px;padding-top:2.5rem;padding-bottom:4rem;}
+        .lp-brand {font-size:1.05rem;font-weight:700;margin:0;}
+        .lp-lead {font-size:2.1rem;line-height:1.2;font-weight:650;letter-spacing:-.015em;
+                  margin:0;text-wrap:balance;}
+        .lp-text {color:#4C6072;font-size:1rem;line-height:1.55;margin:.6rem 0 0;max-width:62ch;}
+        .lp-ribbon {display:flex;height:10px;gap:2px;margin:1.1rem 0 .7rem;}
+        .lp-ribbon span {display:block;min-width:4px;}
+        .lp-facts {display:flex;flex-wrap:wrap;gap:.3rem 1.8rem;color:#4C6072;font-size:.92rem;}
+        .lp-facts b {color:#13304A;font-variant-numeric:tabular-nums;}
+        .lp-block {font-family:"Source Code Pro",monospace;font-size:1.15rem;font-weight:600;
+                   margin:0;overflow-wrap:anywhere;}
+        .lp-score {color:#4C6072;margin:.25rem 0 0;}
+        .lp-score b {color:#B3401F;font-variant-numeric:tabular-nums;}
+        .lp-log {background:#F2F6F8;border-radius:6px;max-height:340px;overflow:auto;
+                 padding:.6rem 0;font-family:"Source Code Pro",monospace;font-size:.78rem;
+                 line-height:1.5;}
+        .lp-log:focus-visible {outline:2px solid #1F6F8B;outline-offset:2px;}
+        .lp-log ol {list-style:none;margin:0;padding:0;}
+        .lp-log li {display:flex;font-size:.8rem;margin:0;padding:.1rem 1rem .1rem 0;
+                    white-space:pre-wrap;overflow-wrap:anywhere;}
+        .lp-log i {flex:0 0 3.2rem;text-align:right;padding-right:1rem;color:#5F7383;
+                   font-style:normal;user-select:none;}
+        .lp-log .warn {color:#9A3412;font-weight:600;}
+        .lp-log .cited {background:#FBE3B5;}
+        .lp-explain {line-height:1.55;}
+        .lp-explain p {margin:0;}
+        .lp-explain h5 {font-size:1rem;font-weight:650;margin:1.1rem 0 .3rem;padding:0;}
+        .lp-explain ul {margin:0;padding-left:1.2rem;}
+        .lp-explain li {margin:.2rem 0;}
+        /* Streamlit has no setting for the uploader's own English text. */
+        [data-testid="stFileUploaderDropzoneInstructions"] {display:none;}
+        [data-testid="stFileUploaderDropzone"] button p {font-size:0;}
+        [data-testid="stFileUploaderDropzone"] button p::after {content:"Dosya seç";font-size:.875rem;}
         </style>
-        """,
-        unsafe_allow_html=True,
+        """
     )
 
 
-def render_metrics(predictions: pd.DataFrame) -> None:
+def _number(value: int) -> str:
+    """Format an integer with Turkish thousands separators."""
+    return f"{value:,}".replace(",", ".")
+
+
+def _decimal(value: float, digits: int) -> str:
+    return f"{value:.{digits}f}".replace(".", ",")
+
+
+def render_summary(predictions: pd.DataFrame, stats: dict[str, int], filename: str) -> None:
     total = len(predictions)
     anomalies = int(predictions["prediction"].sum()) if total else 0
-    normal = total - anomalies
-    anomaly_rate = (100.0 * anomalies / total) if total else 0.0
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Analiz edilen blok", f"{total:,}")
-    col2.metric("Anomali", f"{anomalies:,}")
-    col3.metric("Normal", f"{normal:,}")
-    col4.metric("Anomali oranı", f"%{anomaly_rate:.2f}")
-
-
-def render_score_chart(predictions: pd.DataFrame) -> None:
-    if predictions.empty:
-        st.info("Grafik oluşturmak için tahmin sonucu bulunmuyor.")
+    if total == 0:
+        st.warning("Bu dosyada HDFS blok kimliği (blk_...) içeren satır bulunamadı.")
         return
+    rate = 100.0 * anomalies / total
+    lead = (
+        f"{_number(total)} blok incelendi, {_number(anomalies)} anomali bulundu"
+        if anomalies
+        else f"{_number(total)} blok incelendi, anomali bulunmadı"
+    )
+    segments = "".join(
+        f'<span style="flex:{count} 1 0;background:{color}"></span>'
+        for count, color in ((anomalies, ANOMALY_COLOR), (total - anomalies, NORMAL_COLOR))
+        if count
+    )
+    unmatched = stats["unmatched_lines"]
+    st.html(
+        f'<p class="lp-lead">{lead}</p>'
+        f'<div class="lp-ribbon" role="img" aria-label="Anomali oranı yüzde {_decimal(rate, 2)}">'
+        f"{segments}</div>"
+        '<div class="lp-facts">'
+        f"<span>Anomali oranı <b>%{_decimal(rate, 2)}</b></span>"
+        f"<span>Normal blok <b>{_number(total - anomalies)}</b></span>"
+        f"<span>Okunan satır <b>{_number(stats['lines_seen'])}</b></span>"
+        f"<span>Şablonla eşleşmeyen satır <b>{_number(unmatched)}</b></span>"
+        f"<span>Dosya <b>{html.escape(filename)}</b></span>"
+        "</div>"
+    )
+    if predictions["anomaly_score"].nunique() == 1:
+        st.warning(
+            "Bütün bloklar aynı anomali skorunu aldı. Bu dosyada skorlar blokları "
+            "birbirinden ayırmıyor; sonucu model başarısı olarak yorumlamayın."
+        )
+    elif predictions["prediction"].nunique() == 1 and anomalies:
+        st.warning(
+            "Bütün bloklar anomali olarak işaretlendi. Satırları örneklenmiş, yani "
+            "blokları eksik dosyalarda bu durum beklenir."
+        )
 
+
+def render_score_chart(predictions: pd.DataFrame, threshold: float) -> None:
     scores = pd.to_numeric(predictions["anomaly_score"], errors="coerce").dropna()
-    unique_scores = scores.nunique()
-    if unique_scores <= 12:
-        # Preserve exact score values for small/discrete distributions. This avoids
-        # misleading auto-expanded histogram edges when every score is identical.
-        distribution = scores.round(4).value_counts().sort_index()
-        chart_data = distribution.rename_axis("Anomali skoru").to_frame("Blok sayısı")
-        chart_data.index = chart_data.index.map(lambda value: f"{value:.4f}")
-    else:
-        bins = pd.cut(scores, bins=10, include_lowest=True)
-        distribution = bins.value_counts(sort=False)
-        chart_data = distribution.rename_axis("Skor aralığı").to_frame("Blok sayısı")
-        chart_data.index = chart_data.index.astype(str)
+    # Bin here so the browser receives 20 rows instead of one row per block.
+    edges = [index / 20 for index in range(21)]
+    counts = pd.cut(scores, bins=edges, include_lowest=True).value_counts(sort=False)
+    data = pd.DataFrame({"start": edges[:-1], "end": edges[1:], "count": counts.to_numpy()})
+    bars = alt.Chart(data).mark_bar(color=NORMAL_COLOR).encode(
+        x=alt.X("start:Q", title="Anomali skoru", scale=alt.Scale(domain=[0, 1])),
+        x2="end:Q",
+        y2=alt.datum(0),
+        y=alt.Y("count:Q", title="Blok sayısı (log ölçek)", scale=alt.Scale(type="symlog")),
+        tooltip=[
+            alt.Tooltip("start:Q", title="Skor başlangıcı"),
+            alt.Tooltip("end:Q", title="Skor bitişi"),
+            alt.Tooltip("count:Q", title="Blok"),
+        ],
+    )
+    rule = alt.Chart(pd.DataFrame({"threshold": [threshold]})).mark_rule(
+        color=ANOMALY_COLOR, strokeWidth=2
+    ).encode(x="threshold:Q")
+    st.altair_chart((bars + rule).properties(height=220), width="stretch")
 
-    st.bar_chart(chart_data, y="Blok sayısı", use_container_width=True)
+
+def _log_html(lines, cited=()) -> str:
+    """Render redacted lines. Log text is untrusted, so every line is escaped."""
+    cited_lines = {line.strip() for line in cited}
+    rows = []
+    for number, line in enumerate(lines, start=1):
+        classes = []
+        if _WARNING_LEVEL.search(line):
+            classes.append("warn")
+        if line.strip() in cited_lines:
+            classes.append("cited")
+        rows.append(
+            f'<li class="{" ".join(classes)}"><i>{number}</i><span>{html.escape(line)}</span></li>'
+        )
+    return (
+        '<div class="lp-log" tabindex="0" role="region" aria-label="Blok logları"><ol>'
+        + "".join(rows)
+        + "</ol></div>"
+    )
+
+
+def _select_anomaly(anomalies: pd.DataFrame, upload_sha256: str) -> int | None:
+    """Return the chosen row's position in ``anomalies`` (never in the filtered view)."""
+    search_text = st.text_input("Blok kimliği ara", placeholder="blk_...").strip()
+    view = anomalies.reset_index(drop=True)
+    if search_text:
+        view = view[
+            view["block_id"].astype(str).str.contains(search_text, case=False, regex=False)
+        ]
+    if view.empty:
+        st.info("Aramayla eşleşen blok yok. Aramayı kısaltıp yeniden deneyin.")
+        return None
+    event = st.dataframe(
+        view[["block_id", "anomaly_score"]],
+        width="stretch",
+        height=min(460, 38 + 35 * len(view)),
+        hide_index=True,
+        on_select="rerun",
+        # Row mode alone reacts only to the narrow checkbox column; cell mode makes
+        # a click anywhere on the row work.
+        selection_mode=["single-row", "single-cell"],
+        # A new search or file starts a new selection, so a row number can never
+        # carry over to a different block.
+        key=f"logpilot_anomaly_table_{upload_sha256[:12]}_{search_text}",
+        column_config={
+            "block_id": st.column_config.TextColumn("Blok kimliği"),
+            "anomaly_score": st.column_config.NumberColumn("Skor", format="%.4f", width="small"),
+        },
+    )
+    rows = event.selection.rows or [cell[0] for cell in event.selection.cells]
+    row = rows[0] if rows and rows[0] < len(view) else 0
+    return int(view.index[row])
+
+
+def _generate_explanation(
+    predictor, uploaded_file, block, *, upload_sha256: str, selection_index: int
+) -> None:
+    st.session_state.pop("logpilot_explanation", None)
+    try:
+        with st.spinner("Yerel model açıklama hazırlıyor. Bu birkaç dakika sürebilir."):
+            # The evidence-only session cache deliberately contains no raw alias
+            # map. Re-extract this block for one short-lived shared redactor scope
+            # covering evidence and model output.
+            redactor = EvidenceRedactor()
+            try:
+                safe_evidence = _load_redacted_evidence(
+                    predictor,
+                    uploaded_file,
+                    str(block["block_id"]),
+                    upload_sha256=upload_sha256,
+                    selection_index=selection_index,
+                    redactor=redactor,
+                )
+                explanation = load_analyzer().explain_redacted_block(
+                    evidence=safe_evidence,
+                    prediction=int(block["prediction"]),
+                    anomaly_score=float(block["anomaly_score"]),
+                )
+                explanation = _redact_model_explanation(redactor, explanation)
+                st.session_state["logpilot_explanation"] = {
+                    "upload_sha256": upload_sha256,
+                    "selection_index": selection_index,
+                    "public_block_id": safe_evidence.public_block_id,
+                    "result": explanation,
+                }
+            finally:
+                redactor.clear()
+    except OllamaError as exc:
+        st.session_state.pop("logpilot_explanation", None)
+        _show_safe_ollama_error(exc)
+    except Exception:
+        st.session_state.pop("logpilot_explanation", None)
+        st.error("Açıklama üretilemedi. Tahmin sonucu değişmedi; yeniden deneyebilirsiniz.")
+
+
+def _current_explanation(upload_sha256: str, selection_index: int) -> dict | None:
+    state = st.session_state.get("logpilot_explanation")
+    if (
+        isinstance(state, dict)
+        and state.get("upload_sha256") == upload_sha256
+        and state.get("selection_index") == selection_index
+    ):
+        return state["result"]
+    return None
+
+
+def _list_html(title: str, items) -> str:
+    if not items:
+        return ""
+    rows = "".join(f"<li>{html.escape(item)}</li>" for item in items)
+    return f"<h5>{title}</h5><ul>{rows}</ul>"
+
+
+def render_explanation(result: dict) -> None:
+    # Model-authored text is untrusted: escape it so it stays plain text.
+    st.html(
+        f'<div class="lp-explain"><p>{html.escape(result["summary"])}</p>'
+        + _list_html("Olası nedenler", result["possible_causes"])
+        + _list_html("Kontrol edilecekler", result["recommendations"])
+        + _list_html("Bu açıklamanın sınırları", result["limitations"])
+        + "</div>"
+    )
+    note = f"Güven: {CONFIDENCE_LABELS[result['confidence']]}."
+    if result["model_confidence"] != result["confidence"]:
+        note += (
+            f" Model {CONFIDENCE_LABELS[result['model_confidence']].lower()} dedi; "
+            "gösterdiği kanıt az olduğu için düşürüldü."
+        )
+    st.caption(note + " Açıklama bir olasılıktır, kesin kök neden değildir.")
+
+
+def render_block_detail(
+    predictor, uploaded_file, anomalies: pd.DataFrame, *, upload_sha256: str, selection_index: int
+) -> None:
+    block = anomalies.iloc[selection_index]
+    block_id = str(block["block_id"])
+    st.html(
+        f'<p class="lp-block">{html.escape(block_id)}</p>'
+        f'<p class="lp-score">Anomali skoru <b>{_decimal(float(block["anomaly_score"]), 4)}</b>, '
+        f"karar eşiği {_decimal(predictor.threshold, 4)}</p>"
+    )
+
+    evidence = _cached_redacted_evidence(upload_sha256, selection_index)
+    if evidence is None:
+        automatic = uploaded_file.size <= AUTO_EVIDENCE_MAX_BYTES
+        if automatic or st.button("Blok loglarını göster"):
+            try:
+                with st.spinner("Bloğun logları okunuyor..."):
+                    evidence = _load_redacted_evidence(
+                        predictor,
+                        uploaded_file,
+                        block_id,
+                        upload_sha256=upload_sha256,
+                        selection_index=selection_index,
+                    )
+            except Exception:
+                _drop_cached_evidence(upload_sha256, selection_index)
+                st.error("Loglar güvenli biçimde maskelenemedi, bu yüzden gösterilmiyor.")
+
+    result = _current_explanation(upload_sha256, selection_index)
+    if evidence is not None:
+        cited = result["evidence"] if result else ()
+        st.html(_log_html(evidence.lines, cited))
+        note = f"{len(evidence.lines)} satır. Kimlik, IP ve yol bilgileri maskelendi."
+        if len(evidence.lines) == 100:
+            note = "İlk 100 satır. Kimlik, IP ve yol bilgileri maskelendi."
+        if cited:
+            note += " Sarı satırlar, açıklamanın dayandığı kanıtlardır."
+        st.caption(note)
+
+    st.markdown("#### Açıklama")
+    label = "Yeniden açıkla" if result else "Bu bloğu açıkla"
+    if st.button(label, type="secondary" if result else "primary", key="logpilot_explain_button"):
+        _generate_explanation(
+            predictor, uploaded_file, block,
+            upload_sha256=upload_sha256, selection_index=selection_index,
+        )
+        if _current_explanation(upload_sha256, selection_index):
+            st.rerun()
+    if result:
+        render_explanation(result)
+    else:
+        st.caption(
+            "Bilgisayarınızdaki Qwen3:4b modeli yalnızca bu bloğun maskelenmiş loglarını "
+            "okur. Anomali kararını ve skoru değiştirmez."
+        )
+
+
+def render_technical_details(predictor, predictions: pd.DataFrame, stats: dict[str, int]) -> None:
+    with st.expander("Skor dağılımı ve model bilgisi"):
+        chart_col, model_col = st.columns([3, 2], gap="large")
+        with chart_col:
+            render_score_chart(predictions, predictor.threshold)
+            st.caption("Kırmızı çizgi karar eşiğidir. Sağında kalan bloklar anomali sayılır.")
+        with model_col:
+            st.markdown(
+                "**Sınıflandırıcı:** Logistic Regression (seed 11)  \n"
+                f"**Karar eşiği:** {_decimal(predictor.threshold, 6)}, doğrulama verisinde seçildi  \n"
+                "**Log ayrıştırıcı:** Drain3, yalnızca eğitim loglarıyla kuruldu  \n"
+                f"**Blok kimliği içeren satır:** {_number(stats['lines_with_block_ids'])}"
+            )
+            st.caption(
+                "Anomali etiketi modelin tahminidir. Bloğun neden bozulduğunu kanıtlamaz."
+            )
+
+
+def _csv_bytes(frame: pd.DataFrame) -> bytes:
+    return frame.to_csv(index=False).encode("utf-8-sig")
 
 
 def main() -> None:
-    st.set_page_config(
-        page_title="LogPilot AI | HDFS Log Intelligence",
-        page_icon="🔎",
-        layout="wide",
-        initial_sidebar_state="expanded",
-    )
+    st.set_page_config(page_title="LogPilot AI", page_icon=PAGE_ICON, layout="wide")
     inject_styles()
-
-    st.markdown('<div class="lp-eyebrow">HDFS INTELLIGENT LOG ANALYTICS</div>',
-                unsafe_allow_html=True)
-    st.title("🔎 LogPilot AI")
-    st.markdown(
-        '<div class="lp-subtitle">Blok seviyesinde log analizi · '
-        'Drain3 event parsing · Logistic Regression</div>',
-        unsafe_allow_html=True,
-    )
-    st.write("HDFS log dosyanızı yükleyin; blokları analiz edin, şüpheli kayıtları "
-             "inceleyin ve kararın dayandığı ham log kanıtlarına ulaşın.")
-    st.divider()
-
-    with st.sidebar:
-        st.header("⚙️ Analiz ayarları")
-        st.caption("Aktif model: Seed 11 · Logistic Regression")
-        st.caption("Karar eşiği model paketindeki doğrulanmış validation eşiğidir.")
-        st.divider()
-        st.subheader("İşleme hattı")
-        st.markdown(
-            "1. HDFS log ayrıştırma\n"
-            "2. Dondurulmuş Drain3 şablon eşleştirme\n"
-            "3. Block bazlı olay sayımı\n"
-            "4. Logistic Regression tahmini"
-        )
-        st.divider()
-        st.caption("Tahmin sırasında Drain3 yeni event template öğrenmez.")
+    st.html('<p class="lp-brand">LogPilot AI</p>')
 
     try:
         predictor = load_predictor()
     except Exception as exc:
         _show_safe_model_load_error(exc)
-        st.info("Gerekirse python -m scripts.export_inference_bundle komutuyla "
-                "model_artifacts/seed_11 paketi oluşturulmalıdır.")
+        st.info("Paketi oluşturmak için proje klasöründe şunu çalıştırın: "
+                "`python -m scripts.export_inference_bundle`")
         st.stop()
 
-    st.subheader("📂 Log dosyası")
+    intro = st.empty()
     uploaded_file = st.file_uploader(
-        "HDFS log dosyası seçin",
+        "HDFS log dosyası (.log veya .txt, en fazla 2 GB)",
         type=["log", "txt"],
-        help="UTF-8 metin dosyaları desteklenir. Sunucu yükleme sınırı 2 GB olarak yapılandırılmıştır. Büyük dosyalar diske parça parça aktarılır; yükleme sırasında Streamlit dosyayı bellekte tutabilir.",
+        help="Dosya UTF-8 metin olmalıdır. Yükleme sırasında bellekte tutulur; "
+             "büyük dosyalarda yeterli RAM ve disk alanı gerekir.",
     )
     if uploaded_file is None:
         _clear_analysis_state()
         _clear_upload_fingerprint()
-        st.info("Başlamak için bir .log veya .txt dosyası yükleyin.")
+        intro.html(
+            '<p class="lp-lead">HDFS loglarındaki anormal blokları bulun</p>'
+            '<p class="lp-text">Log dosyanızı yükleyin. LogPilot satırları blok kimliğine '
+            "göre gruplar, alışılmadık blokları işaretler ve seçtiğiniz blokta neyin ters "
+            "gitmiş olabileceğini açıklar. Dosya bu bilgisayarda işlenir.</p>"
+        )
         return
 
     try:
-        with st.spinner("Yükleme içeriği doğrulanıyor..."):
+        with st.spinner("Dosya kontrol ediliyor..."):
             upload_sha256 = uploaded_file_sha256(uploaded_file)
     except Exception:
         _clear_analysis_state()
         _clear_upload_fingerprint()
-        st.error("Yüklenen dosyanın kimliği doğrulanamadı; analiz durduruldu.")
+        st.error("Dosya okunamadı. Dosyayı kaldırıp yeniden yükleyin.")
         return
     _invalidate_for_upload(upload_sha256)
 
-    st.caption(f"Seçilen dosya: **{uploaded_file.name}** · "
-               f"{uploaded_file.size / (1024 * 1024):.2f} MB")
-    analyze_col, clear_col = st.columns([3, 1])
-    with analyze_col:
-        run_analysis = st.button("▶  Logları analiz et", type="primary",
-                                 use_container_width=True)
-    with clear_col:
-        clear_analysis = st.button("Sonuçları temizle", use_container_width=True)
-
-    if clear_analysis:
-        _clear_analysis_state()
-        st.rerun()
-
-    if run_analysis:
+    analyzed = "logpilot_predictions" in st.session_state
+    if not analyzed:
+        action = st.empty()
+        if not action.button("Logları analiz et", type="primary"):
+            return
+        action.empty()
         _clear_analysis_state()
         try:
-            with st.spinner("Dosya geçici diske aktarılıyor ve log satırları analiz ediliyor..."):
+            with st.spinner("Loglar analiz ediliyor. Büyük dosyalarda uzun sürebilir."):
                 with staged_upload(uploaded_file) as log_path:
                     predictions, stats = predictor.predict_lines(decoded_lines(log_path))
             st.session_state["logpilot_predictions"] = predictions
@@ -438,247 +683,41 @@ def main() -> None:
             _show_safe_prediction_error(exc)
             st.stop()
 
-    predictions = st.session_state.get("logpilot_predictions")
-    if predictions is None:
-        st.info("Analiz başlatıldığında özet, skor dağılımı ve block inceleme alanları burada görünecek.")
-        return
-
-    if st.session_state.get("logpilot_analysis_sha256") != upload_sha256:
-        st.warning("Yeni dosya için güncel sonuçları görmek üzere analizi yeniden çalıştırın.")
-        return
-
-    analyzed_filename = uploaded_file.name
+    predictions = st.session_state["logpilot_predictions"]
     stats = st.session_state["logpilot_stats"]
-    st.divider()
-    st.subheader("📊 Analiz özeti")
-    render_metrics(predictions)
-    st.caption(
-        f"Dosya: {analyzed_filename}  ·  Okunan satır: {stats['lines_seen']:,}  ·  "
-        f"Block ID içeren satır: {stats['lines_with_block_ids']:,}  ·  "
-        f"Eşleşmeyen satır: {stats['unmatched_lines']:,}  ·  "
-        f"Karar eşiği: {predictor.threshold:.6f}"
-    )
-
-    overview_tab, anomalies_tab, evidence_tab, explanation_tab = st.tabs(
-        ["Genel görünüm", "Anomali inceleme", "Ham log kanıtı", "LLM açıklama"]
-    )
-
-    with overview_tab:
-        chart_col, context_col = st.columns([1.35, 1])
-        with chart_col:
-            st.markdown("#### Anomali skor dağılımı")
-            render_score_chart(predictions)
-            if not predictions.empty and predictions["anomaly_score"].nunique() == 1:
-                only_score = float(predictions["anomaly_score"].iloc[0])
-                st.warning(
-                    f"Bu dosyadaki tüm block'lar aynı anomali skorunu ({only_score:.4f}) "
-                    "aldı. Bu veri seti için skorlar arasında ayrım yapılamıyor; "
-                    "bu sonucu tek başına model performansı olarak yorumlamayın."
-                )
-            elif predictions["prediction"].nunique() == 1:
-                st.warning(
-                    "Bu dosyada model yalnızca tek bir sınıf tahmin etti. "
-                    "Sonucu veri setinin özelliklerini dikkate alarak yorumlayın."
-                )
-        with context_col:
-            st.markdown("#### Sınıf dağılımı")
-            counts = predictions["prediction_label"].value_counts()
-            class_data = pd.DataFrame({
-                "Blok sayısı": [int(counts.get("Normal", 0)),
-                                int(counts.get("Anomaly", 0))]
-            }, index=["Normal", "Anomali"])
-            st.bar_chart(class_data, y="Blok sayısı", use_container_width=True)
-            st.markdown("#### Model bilgisi")
-            st.write("**Model:** Logistic Regression")
-            st.write("**Seed:** 11")
-            st.write(f"**Karar eşiği:** {predictor.threshold:.6f}")
-            st.write("**Parser:** Train-only, frozen Drain3")
-        st.info("Anomali etiketi modelin sınıflandırma kararıdır; tek başına kök nedeni kanıtlamaz.")
+    render_summary(predictions, stats, uploaded_file.name)
+    if predictions.empty:
+        return
 
     anomalies = predictions.loc[predictions["prediction"] == 1].copy()
-    with anomalies_tab:
-        st.markdown("#### Tespit edilen anomaliler")
-        if anomalies.empty:
-            st.success("Bu dosyada seçilen karar eşiğini aşan blok bulunamadı.")
-        else:
-            filter_col, score_col = st.columns([1.5, 1])
-            with filter_col:
-                search_text = st.text_input("Block ID ara", placeholder="blk_...")
-            with score_col:
-                min_score = st.slider("Minimum anomali skoru", 0.0, 1.0, 0.0, 0.01)
-            filtered = anomalies[anomalies["anomaly_score"] >= min_score].copy()
-            if search_text.strip():
-                filtered = filtered[
-                    filtered["block_id"].astype(str).str.contains(
-                        search_text.strip(), case=False, regex=False
-                    )
-                ]
-            st.caption(f"{len(filtered):,} / {len(anomalies):,} anomali gösteriliyor.")
-            st.dataframe(
-                filtered,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "block_id": st.column_config.TextColumn("Block ID"),
-                    "anomaly_score": st.column_config.ProgressColumn(
-                        "Anomali skoru", min_value=0.0, max_value=1.0, format="%.4f"
-                    ),
-                    "prediction": None,
-                    "prediction_label": st.column_config.TextColumn("Sınıf"),
-                },
-            )
-            csv = anomalies.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                "⬇ Anomali listesini CSV indir", data=csv,
-                file_name="logpilot_anomalies.csv", mime="text/csv",
-            )
-            all_csv = predictions.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                "⬇ Tüm block sonuçlarını CSV indir", data=all_csv,
-                file_name="logpilot_all_predictions.csv", mime="text/csv",
-            )
-
-    with evidence_tab:
-        st.markdown("#### Block bazında ham log inceleme")
-        if anomalies.empty:
-            st.info("İncelenecek anomali bulunmuyor.")
-        else:
-            evidence_options = anomalies["block_id"].astype(str).tolist()
-            evidence_selection = st.selectbox(
-                "Log kanıtını görüntülemek için block seçin",
-                options=list(range(len(evidence_options))),
-                format_func=lambda index: evidence_options[index],
-                key="logpilot_evidence_selection",
-            )
-            selected_block = evidence_options[evidence_selection]
-            if st.button("Seçili block'un redakte edilmiş kanıtını getir", type="primary"):
-                try:
-                    _load_redacted_evidence(
-                        predictor,
-                        uploaded_file,
-                        selected_block,
-                        upload_sha256=upload_sha256,
-                        selection_index=evidence_selection,
-                    )
-                except Exception:
-                    _drop_cached_evidence(upload_sha256, evidence_selection)
-                    st.error("Kanıt güvenli biçimde hazırlanamadı; ham log gösterilmedi.")
-
-            safe_evidence = _cached_redacted_evidence(upload_sha256, evidence_selection)
-            if safe_evidence is not None:
-                st.markdown(f"**{safe_evidence.public_block_id} · Redakte edilmiş log kanıtı**")
-                if safe_evidence.lines:
-                    st.caption(f"{len(safe_evidence.lines)} redakte edilmiş satır gösteriliyor (blok başına en fazla 100).")
-                    st.code("\n".join(safe_evidence.lines), language="text")
-                else:
-                    st.warning("Seçilen block için kanıt satırı bulunamadı.")
-            else:
-                st.caption("Kanıtı görüntülemek için bir block seçip butona basın.")
-
-    with explanation_tab:
-        st.markdown("#### Seçilen anomali için LLM destekli açıklama")
-        st.caption(
-            "LLM yalnızca seçilen anormal bloğun ham log kayıtlarını inceler. "
-            "Sınıflandırıcının tahminini veya anomali skorunu değiştirmez."
-        )
-        if anomalies.empty:
-            st.info("Açıklama üretmek için önce en az bir anormal blok tespit edilmelidir.")
-        else:
-            explanation_selection = st.selectbox(
-                "Açıklanacak anormal blok",
-                options=list(range(len(anomalies))),
-                format_func=lambda index: str(anomalies.iloc[index]["block_id"]),
-                key="logpilot_explanation_selection",
-            )
-            explanation_block = str(anomalies.iloc[explanation_selection]["block_id"])
-            selected_prediction = anomalies.iloc[explanation_selection]
-            info_col, score_col = st.columns(2)
-            info_col.metric("Sınıflandırıcı kararı", "Anomaly")
-            score_col.metric("Anomali skoru", f"{float(selected_prediction['anomaly_score']):.4f}")
-            if st.button("Seçili blok için açıklama üret", type="primary", key="logpilot_explain_button"):
-                st.session_state.pop("logpilot_explanation", None)
-                try:
-                    with st.spinner("Redakte edilmiş kanıt hazırlanıyor ve yerel LLM açıklama üretiyor..."):
-                        # The evidence-only session cache deliberately contains no
-                        # raw alias map. Re-extract this block for one short-lived
-                        # shared redactor scope covering evidence and model output.
-                        redactor = EvidenceRedactor()
-                        try:
-                            safe_evidence = _load_redacted_evidence(
-                                predictor,
-                                uploaded_file,
-                                explanation_block,
-                                upload_sha256=upload_sha256,
-                                selection_index=explanation_selection,
-                                redactor=redactor,
-                            )
-                            explanation = load_analyzer().explain_redacted_block(
-                                evidence=safe_evidence,
-                                prediction=int(selected_prediction["prediction"]),
-                                anomaly_score=float(selected_prediction["anomaly_score"]),
-                            )
-                            explanation = _redact_model_explanation(
-                                redactor, explanation
-                            )
-                            st.session_state["logpilot_explanation"] = {
-                                "upload_sha256": upload_sha256,
-                                "selection_index": explanation_selection,
-                                "public_block_id": safe_evidence.public_block_id,
-                                "result": explanation,
-                            }
-                        finally:
-                            redactor.clear()
-                except OllamaError as exc:
-                    st.session_state.pop("logpilot_explanation", None)
-                    _show_safe_ollama_error(exc)
-                except Exception:
-                    st.session_state.pop("logpilot_explanation", None)
-                    st.error("Redakte edilmiş kanıtla açıklama üretilemedi; ham kanıt gönderilmedi.")
-
-            explanation_state = st.session_state.get("logpilot_explanation")
-            if (
-                explanation_state
-                and explanation_state.get("upload_sha256") == upload_sha256
-                and explanation_state.get("selection_index") == explanation_selection
-            ):
-                result = explanation_state["result"]
-                st.divider()
-                st.markdown("##### Açıklama özeti")
-                st.write(result["summary"])
-                st.markdown("##### Olası nedenler")
-                for item in result["possible_causes"]:
-                    st.markdown(f"- {item}")
-                st.markdown("##### Log kanıtları")
-                if result["evidence"]:
-                    for line in result["evidence"]:
-                        st.code(line, language="text")
-                else:
-                    st.info("LLM belirli bir kanıt satırı seçmedi.")
-                st.markdown("##### Önerilen inceleme adımları")
-                for item in result["recommendations"]:
-                    st.markdown(f"- {item}")
-                if result["limitations"]:
-                    st.markdown("##### Sınırlılıklar")
-                    for item in result["limitations"]:
-                        st.markdown(f"- {item}")
-                confidence_labels = {"düşük": "Düşük", "orta": "Orta", "yüksek": "Yüksek"}
-                st.metric("Kanıta göre sınırlandırılmış güven seviyesi", confidence_labels[result["confidence"]])
-                if result["model_confidence"] != result["confidence"]:
-                    st.caption(
-                        f"Modelin ham güven beyanı: {confidence_labels[result['model_confidence']]}. "
-                        "Gösterilen seviye, seçilen kanıt sayısına göre daha ihtiyatlı hale getirildi."
-                    )
-                st.warning(
-                    "Bu açıklama olası nedenleri ve inceleme adımlarını sunar; "
-                    "HDFS normal/anormal etiketi gerçek kök nedeni kanıtlamaz."
+    if not anomalies.empty:
+        st.space("small")
+        list_col, detail_col = st.columns([2, 3], gap="large")
+        with list_col:
+            selection_index = _select_anomaly(anomalies, upload_sha256)
+        with detail_col:
+            if selection_index is not None:
+                render_block_detail(
+                    predictor, uploaded_file, anomalies,
+                    upload_sha256=upload_sha256, selection_index=selection_index,
                 )
 
-    st.divider()
-    st.markdown(
-        '<div class="lp-note">LogPilot AI · HDFS block-level anomaly detection · '
-        'Model tahmini ve log kanıtı ayrı değerlendirilmelidir.</div>',
-        unsafe_allow_html=True,
-    )
+    st.space("small")
+    render_technical_details(predictor, predictions, stats)
+    with st.container(horizontal=True):
+        # Callables build each CSV only on click, not on every rerun.
+        if not anomalies.empty:
+            st.download_button(
+                "Anomalileri indir (CSV)", data=lambda: _csv_bytes(anomalies),
+                file_name="logpilot_anomalies.csv", mime="text/csv", on_click="ignore",
+            )
+        st.download_button(
+            "Tüm blokları indir (CSV)", data=lambda: _csv_bytes(predictions),
+            file_name="logpilot_all_predictions.csv", mime="text/csv", on_click="ignore",
+        )
+        if st.button("Sonuçları temizle", type="tertiary"):
+            _clear_analysis_state()
+            st.rerun()
 
 
 if __name__ == "__main__":
