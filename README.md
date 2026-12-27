@@ -172,13 +172,15 @@ The application is fixed to `http://localhost:11434` and the model `qwen3:4b` (3
 streamlit run src/app/streamlit_app.py
 ```
 
-Start it from the repository root so `.streamlit/config.toml` is applied. Open the local URL shown in the terminal and upload an HDFS `.log` or `.txt` file, then select **Logları analiz et**. Everything is on one page:
+Start it from the repository root so `.streamlit/config.toml` is applied. Open the local URL shown in the terminal and upload an HDFS `.log` or `.txt` file, then select **Logları analiz et**. The dashboard uses a dark theme. The left panel holds the logo, the file picker and **Logları analiz et**; after an analysis it also holds a two-item menu (**Anomaliler**, **Genel bakış**), the CSV downloads of the anomalies and of all blocks, and **Sonuçları temizle**. Above both views, summary cards show the anomalous, normal and analyzed block counts, the anomaly rate and the number of lines read.
 
-- a summary line with the number of blocks and anomalies, the anomaly rate, and line counts;
-- on the left, the list of anomalous blocks with their scores and a search box for block IDs;
-- on the right, the selected block: its score, the decision threshold and its **redacted** log lines (up to 100). For files over 50 MB the lines are read when you select **Blok loglarını göster**;
-- a **Bu bloğu açıkla** button that asks the local model for a structured explanation of that block: possible causes, recommended checks, limitations and a conservative confidence level. The log lines the explanation relies on are highlighted in yellow;
-- at the bottom, a collapsed section with the score distribution and model information, CSV downloads of the anomalies and of all blocks, and **Sonuçları temizle**.
+**Anomaliler** shows:
+
+- on the left, the list of anomalous blocks with their scores; a search box for block IDs appears when there are more than 10;
+- on the right, the selected block: its score, a **Bu bloğu açıkla** button and its **redacted** log lines (up to 100). For files over 50 MB the lines are read when you select **Blok loglarını göster**;
+- the button asks the local model for a structured explanation of that block: possible causes, recommended checks, limitations and a conservative confidence level. The log lines the explanation relies on are highlighted in yellow.
+
+**Genel bakış** shows the score distribution, file line counts and model information, including the decision threshold. The selected block is kept when you switch between the two views.
 
 The anomaly list and the CSV downloads show the original block IDs from the uploaded file. The evidence view and the LLM prompt use redacted aliases (below).
 

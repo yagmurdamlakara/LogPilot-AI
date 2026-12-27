@@ -57,6 +57,7 @@ def test_selection_maps_back_to_the_unfiltered_list(monkeypatch, search, rows, c
         index=[10, 11, 12, 13],
     )
     event = SimpleNamespace(selection=SimpleNamespace(rows=rows, cells=cells))
+    monkeypatch.setattr(streamlit_app, "SEARCH_MIN_ROWS", 0)
     monkeypatch.setattr(streamlit_app.st, "text_input", lambda *_, **__: search)
     monkeypatch.setattr(streamlit_app.st, "dataframe", lambda *_, **__: event)
     monkeypatch.setattr(streamlit_app.st, "info", lambda *_: None)
@@ -69,4 +70,24 @@ def test_page_requests_nothing_from_outside_servers():
     source = (ROOT / "src" / "app" / "streamlit_app.py").read_text(encoding="utf-8")
 
     assert config["browser"]["gatherUsageStats"] is False
-    assert "https://" not in source and "http://" not in source
+    outside = source.replace("http://www.w3.org/2000/svg", "")  # an XML name, never requested
+    assert "https://" not in outside and "http://" not in outside
+
+
+@pytest.mark.parametrize(("default", "expected"), [(2, 2), (9, 0)])
+def test_the_opened_block_survives_a_visit_to_the_other_view(monkeypatch, default, expected):
+    anomalies = pd.DataFrame({"block_id": ["blk_1", "blk_2", "blk_3"], "anomaly_score": [0.9] * 3})
+    event = SimpleNamespace(selection=SimpleNamespace(rows=[], cells=[]))
+    monkeypatch.setattr(streamlit_app.st, "dataframe", lambda *_, **__: event)
+
+    assert streamlit_app._select_anomaly(anomalies, "sha", default) == expected
+
+
+def test_the_tab_icon_and_the_sidebar_logo_show_the_same_mark():
+    icon = streamlit_app._logo_icon().convert("RGB")
+    svg = streamlit_app._logo_svg()
+
+    for color, _points in streamlit_app.LOGO_SHAPES:
+        assert color in svg
+    assert icon.size == (64, 64)
+    assert icon.getpixel((30, 32)) == (0xFF, 0x7A, 0x72)
