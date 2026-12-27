@@ -1,6 +1,7 @@
 """Streamlit dashboard for HDFS block-level anomaly detection."""
 from __future__ import annotations
 
+import base64
 import sys
 import hashlib
 import html
@@ -17,7 +18,7 @@ if str(ROOT) not in sys.path:
 import altair as alt
 import pandas as pd
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from src.inference.predictor import LogPilotPredictor
 from src.llm.analyzer import HDFSLogAnalyzer
@@ -31,14 +32,16 @@ UPLOAD_FINGERPRINT_CHUNK_SIZE = 8 * 1024 * 1024
 # Evidence needs another pass over the file. Small files load it on selection;
 # larger ones wait for an explicit click.
 AUTO_EVIDENCE_MAX_BYTES = 50 * 1024 * 1024
-# Drawn locally: a ":material/..." icon would be fetched from Google's servers.
-PAGE_ICON = Image.new("RGB", (32, 32), "#1F6F8B")
-NORMAL_COLOR = "#A9C3CF"
-ANOMALY_COLOR = "#B3401F"
+SEARCH_MIN_ROWS = 10
+VIEWS = ("Anomaliler", "Genel bakış")
+VIEW_ICONS = {VIEWS[0]: ":material/warning:", VIEWS[1]: ":material/monitoring:"}
+NORMAL_COLOR = "#7C8AFF"
+ANOMALY_COLOR = "#FF7A72"
 CONFIDENCE_LABELS = {"düşük": "Düşük", "orta": "Orta", "yüksek": "Yüksek"}
 _WARNING_LEVEL = re.compile(r"\b(?:WARN|ERROR|FATAL)\b")
 
 _ANALYSIS_STATE_KEYS = (
+    "logpilot_selected",
     "logpilot_predictions",
     "logpilot_stats",
     "logpilot_analysis_sha256",
@@ -296,39 +299,96 @@ def staged_upload(uploaded_file, *, chunk_size: int = 8 * 1024 * 1024):
             temporary_path.unlink(missing_ok=True)
 
 
+# The mark: three log lines that together point forward; the red one is the anomaly.
+# One list of shapes (on a 64 x 64 grid) feeds both the sidebar logo and the tab icon.
+LOGO_TILE = "#1C2233"
+LOGO_SHAPES = (
+    ("#8C98FF", ((14, 16), (33, 16), (42, 25), (14, 25))),
+    ("#FF7A72", ((14, 27.5), (44.5, 27.5), (49, 32), (44.5, 36.5), (14, 36.5))),
+    ("#8C98FF", ((14, 39), (42, 39), (33, 48), (14, 48))),
+)
+
+
+def _logo_svg() -> str:
+    shapes = "".join(
+        f'<polygon fill="{color}" points="{" ".join(f"{x},{y}" for x, y in points)}"/>'
+        for color, points in LOGO_SHAPES
+    )
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+        f'<rect width="64" height="64" rx="15" fill="{LOGO_TILE}"/>{shapes}</svg>'
+    )
+
+
+def _logo_icon(size: int = 64) -> Image.Image:
+    """Draw the tab icon locally; a ":material/..." icon would be fetched from Google."""
+    scale = max(8, size // 16)
+    image = Image.new("RGBA", (64 * scale, 64 * scale))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((0, 0, 64 * scale - 1, 64 * scale - 1), 15 * scale, fill=LOGO_TILE)
+    for color, points in LOGO_SHAPES:
+        draw.polygon([(x * scale, y * scale) for x, y in points], fill=color)
+    return image.resize((size, size), Image.LANCZOS)
+
+
 def inject_styles() -> None:
     st.html(
         """
         <style>
-        .block-container {max-width:1240px;padding-top:2.5rem;padding-bottom:4rem;}
-        .lp-brand {font-size:1.05rem;font-weight:700;margin:0;}
-        .lp-lead {font-size:2.1rem;line-height:1.2;font-weight:650;letter-spacing:-.015em;
-                  margin:0;text-wrap:balance;}
-        .lp-text {color:#4C6072;font-size:1rem;line-height:1.55;margin:.6rem 0 0;max-width:62ch;}
-        .lp-ribbon {display:flex;height:10px;gap:2px;margin:1.1rem 0 .7rem;}
-        .lp-ribbon span {display:block;min-width:4px;}
-        .lp-facts {display:flex;flex-wrap:wrap;gap:.3rem 1.8rem;color:#4C6072;font-size:.92rem;}
-        .lp-facts b {color:#13304A;font-variant-numeric:tabular-nums;}
-        .lp-block {font-family:"Source Code Pro",monospace;font-size:1.15rem;font-weight:600;
-                   margin:0;overflow-wrap:anywhere;}
-        .lp-score {color:#4C6072;margin:.25rem 0 0;}
-        .lp-score b {color:#B3401F;font-variant-numeric:tabular-nums;}
-        .lp-log {background:#F2F6F8;border-radius:6px;max-height:340px;overflow:auto;
-                 padding:.6rem 0;font-family:"Source Code Pro",monospace;font-size:.78rem;
-                 line-height:1.5;}
-        .lp-log:focus-visible {outline:2px solid #1F6F8B;outline-offset:2px;}
+        :root {--lp-card:#14171B;--lp-line:#262B32;--lp-text:#E8EAED;--lp-muted:#9AA2AD;
+               --lp-red:#FF7A72;--lp-mono:"Source Code Pro",monospace;}
+        .block-container {max-width:1280px;padding-top:2.2rem;padding-bottom:3rem;}
+        [data-testid="stHeader"] {background:transparent;}
+        [data-testid="stSidebar"] {border-right:1px solid var(--lp-line);}
+        .lp-brand {display:flex;align-items:center;gap:.7rem;font-size:1.25rem;font-weight:650;
+                   margin:-3.4rem 0 .6rem;color:var(--lp-text);}
+        .lp-brand img {width:2.25rem;height:2.25rem;flex:none;}
+        @media (max-width:640px) {.block-container {padding-top:3.8rem;}}
+        .lp-lead {font-size:1.6rem;line-height:1.25;font-weight:600;margin:0;
+                  color:var(--lp-text);text-wrap:balance;}
+        .lp-text {color:var(--lp-muted);font-size:1rem;line-height:1.6;margin:.6rem 0 0;max-width:60ch;}
+        .lp-cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.9rem;
+                   margin-top:1rem;}
+        .lp-card {background:var(--lp-card);border:1px solid var(--lp-line);border-radius:10px;
+                  padding:.95rem 1.05rem;}
+        .lp-card p {margin:0;color:var(--lp-muted);font-size:.9rem;display:flex;
+                    justify-content:space-between;gap:.5rem;}
+        .lp-card strong {display:block;margin-top:.5rem;font-size:1.7rem;line-height:1.15;
+                         font-weight:550;color:var(--lp-text);font-variant-numeric:tabular-nums;}
+        .lp-chip {background:#3A1D1C;color:#FF9A93;border-radius:4px;padding:0 .4rem;
+                  font-size:.82rem;font-variant-numeric:tabular-nums;}
+        .lp-block {font-family:var(--lp-mono);font-size:1.05rem;font-weight:600;margin:0;
+                   color:var(--lp-text);overflow-wrap:anywhere;}
+        .lp-score {color:var(--lp-muted);margin:.25rem 0 0;}
+        .lp-score b {color:var(--lp-red);font-variant-numeric:tabular-nums;}
+        .lp-log {background:#0C0E11;border:1px solid var(--lp-line);border-radius:8px;
+                 max-height:340px;overflow:auto;padding:.6rem 0;font-family:var(--lp-mono);
+                 line-height:1.5;color:#C9CED6;}
+        .lp-log:focus-visible {outline:2px solid #7C8AFF;outline-offset:2px;}
         .lp-log ol {list-style:none;margin:0;padding:0;}
         .lp-log li {display:flex;font-size:.8rem;margin:0;padding:.1rem 1rem .1rem 0;
                     white-space:pre-wrap;overflow-wrap:anywhere;}
-        .lp-log i {flex:0 0 3.2rem;text-align:right;padding-right:1rem;color:#5F7383;
+        .lp-log i {flex:0 0 3.2rem;text-align:right;padding-right:1rem;color:#858E99;
                    font-style:normal;user-select:none;}
-        .lp-log .warn {color:#9A3412;font-weight:600;}
-        .lp-log .cited {background:#FBE3B5;}
+        .lp-log .warn {color:#FF9A93;font-weight:600;}
+        .lp-log .cited {background:#3B3013;color:#FFE3A3;}
         .lp-explain {line-height:1.55;}
         .lp-explain p {margin:0;}
         .lp-explain h5 {font-size:1rem;font-weight:650;margin:1.1rem 0 .3rem;padding:0;}
         .lp-explain ul {margin:0;padding-left:1.2rem;}
         .lp-explain li {margin:.2rem 0;}
+        /* The view switch is a radio group drawn as a menu. */
+        [data-testid="stSidebar"] [role="radiogroup"] {gap:.25rem;width:100%;}
+        [data-testid="stSidebar"] [role="radiogroup"] label {width:100%;margin:0;
+            padding:.5rem .65rem;border-radius:8px;border:1px solid transparent;}
+        [data-testid="stSidebar"] [role="radiogroup"] > div {width:100%;}
+        [data-testid="stSidebar"] [role="radiogroup"] div:has(+ [data-testid="stMarkdownContainer"]) {
+            display:none;}
+        [data-testid="stSidebar"] [role="radiogroup"] label:hover {background:#191D22;}
+        [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+            background:#1E2329;border-color:var(--lp-line);}
+        [data-testid="stSidebar"] [role="radiogroup"] label:has(input:focus-visible) {
+            outline:2px solid #7C8AFF;}
         /* Streamlit has no setting for the uploader's own English text. */
         [data-testid="stFileUploaderDropzoneInstructions"] {display:none;}
         [data-testid="stFileUploaderDropzone"] button p {font-size:0;}
@@ -347,35 +407,25 @@ def _decimal(value: float, digits: int) -> str:
     return f"{value:.{digits}f}".replace(".", ",")
 
 
-def render_summary(predictions: pd.DataFrame, stats: dict[str, int], filename: str) -> None:
+def _card_html(label: str, value: str, chip: str = "") -> str:
+    chip_html = f'<span class="lp-chip">{chip}</span>' if chip else ""
+    return f'<div class="lp-card"><p>{label}{chip_html}</p><strong>{value}</strong></div>'
+
+
+def render_summary(predictions: pd.DataFrame, stats: dict[str, int]) -> None:
     total = len(predictions)
     anomalies = int(predictions["prediction"].sum()) if total else 0
     if total == 0:
         st.warning("Bu dosyada HDFS blok kimliği (blk_...) içeren satır bulunamadı.")
         return
-    rate = 100.0 * anomalies / total
-    lead = (
-        f"{_number(total)} blok incelendi, {_number(anomalies)} anomali bulundu"
-        if anomalies
-        else f"{_number(total)} blok incelendi, anomali bulunmadı"
-    )
-    segments = "".join(
-        f'<span style="flex:{count} 1 0;background:{color}"></span>'
-        for count, color in ((anomalies, ANOMALY_COLOR), (total - anomalies, NORMAL_COLOR))
-        if count
-    )
-    unmatched = stats["unmatched_lines"]
+    rate = _decimal(100.0 * anomalies / total, 2)
     st.html(
-        f'<p class="lp-lead">{lead}</p>'
-        f'<div class="lp-ribbon" role="img" aria-label="Anomali oranı yüzde {_decimal(rate, 2)}">'
-        f"{segments}</div>"
-        '<div class="lp-facts">'
-        f"<span>Anomali oranı <b>%{_decimal(rate, 2)}</b></span>"
-        f"<span>Normal blok <b>{_number(total - anomalies)}</b></span>"
-        f"<span>Okunan satır <b>{_number(stats['lines_seen'])}</b></span>"
-        f"<span>Şablonla eşleşmeyen satır <b>{_number(unmatched)}</b></span>"
-        f"<span>Dosya <b>{html.escape(filename)}</b></span>"
-        "</div>"
+        '<p class="lp-lead">Özet</p><div class="lp-cards">'
+        + _card_html("Anormal blok", _number(anomalies), f"%{rate}" if anomalies else "")
+        + _card_html("Normal blok", _number(total - anomalies))
+        + _card_html("İncelenen blok", _number(total))
+        + _card_html("Okunan satır", _number(stats["lines_seen"]))
+        + "</div>"
     )
     if predictions["anomaly_score"].nunique() == 1:
         st.warning(
@@ -432,9 +482,14 @@ def _log_html(lines, cited=()) -> str:
     )
 
 
-def _select_anomaly(anomalies: pd.DataFrame, upload_sha256: str) -> int | None:
+def _select_anomaly(
+    anomalies: pd.DataFrame, upload_sha256: str, default: int = 0
+) -> int | None:
     """Return the chosen row's position in ``anomalies`` (never in the filtered view)."""
-    search_text = st.text_input("Blok kimliği ara", placeholder="blk_...").strip()
+    # A short list is quicker to read than to search.
+    search_text = ""
+    if len(anomalies) > SEARCH_MIN_ROWS:
+        search_text = st.text_input("Blok kimliği ara", placeholder="blk_...").strip()
     view = anomalies.reset_index(drop=True)
     if search_text:
         view = view[
@@ -461,8 +516,9 @@ def _select_anomaly(anomalies: pd.DataFrame, upload_sha256: str) -> int | None:
         },
     )
     rows = event.selection.rows or [cell[0] for cell in event.selection.cells]
-    row = rows[0] if rows and rows[0] < len(view) else 0
-    return int(view.index[row])
+    if rows and rows[0] < len(view):
+        return int(view.index[rows[0]])
+    return default if default in view.index else int(view.index[0])
 
 
 def _generate_explanation(
@@ -549,8 +605,7 @@ def render_block_detail(
     block_id = str(block["block_id"])
     st.html(
         f'<p class="lp-block">{html.escape(block_id)}</p>'
-        f'<p class="lp-score">Anomali skoru <b>{_decimal(float(block["anomaly_score"]), 4)}</b>, '
-        f"karar eşiği {_decimal(predictor.threshold, 4)}</p>"
+        f'<p class="lp-score">Anomali skoru <b>{_decimal(float(block["anomaly_score"]), 4)}</b></p>'
     )
 
     evidence = _cached_redacted_evidence(upload_sha256, selection_index)
@@ -571,17 +626,6 @@ def render_block_detail(
                 st.error("Loglar güvenli biçimde maskelenemedi, bu yüzden gösterilmiyor.")
 
     result = _current_explanation(upload_sha256, selection_index)
-    if evidence is not None:
-        cited = result["evidence"] if result else ()
-        st.html(_log_html(evidence.lines, cited))
-        note = f"{len(evidence.lines)} satır. Kimlik, IP ve yol bilgileri maskelendi."
-        if len(evidence.lines) == 100:
-            note = "İlk 100 satır. Kimlik, IP ve yol bilgileri maskelendi."
-        if cited:
-            note += " Sarı satırlar, açıklamanın dayandığı kanıtlardır."
-        st.caption(note)
-
-    st.markdown("#### Açıklama")
     label = "Yeniden açıkla" if result else "Bu bloğu açıkla"
     if st.button(label, type="secondary" if result else "primary", key="logpilot_explain_button"):
         _generate_explanation(
@@ -594,37 +638,95 @@ def render_block_detail(
         render_explanation(result)
     else:
         st.caption(
-            "Bilgisayarınızdaki Qwen3:4b modeli yalnızca bu bloğun maskelenmiş loglarını "
-            "okur. Anomali kararını ve skoru değiştirmez."
+            "Yerel dil modeli bu bloğun loglarını okuyup olası nedenleri yazar. "
+            "Bir iki dakika sürebilir."
         )
 
+    if evidence is not None:
+        st.markdown("**Bloğun logları**")
+        cited = result["evidence"] if result else ()
+        st.html(_log_html(evidence.lines, cited))
+        note = f"{len(evidence.lines)} satır. Kimlik, IP ve yol bilgileri maskelendi."
+        if len(evidence.lines) == 100:
+            note = "İlk 100 satır. Kimlik, IP ve yol bilgileri maskelendi."
+        if cited:
+            note += " Sarı satırlar, açıklamanın dayandığı kanıtlardır."
+        st.caption(note)
 
-def render_technical_details(predictor, predictions: pd.DataFrame, stats: dict[str, int]) -> None:
-    with st.expander("Skor dağılımı ve model bilgisi"):
-        chart_col, model_col = st.columns([3, 2], gap="large")
-        with chart_col:
-            render_score_chart(predictions, predictor.threshold)
-            st.caption("Kırmızı çizgi karar eşiğidir. Sağında kalan bloklar anomali sayılır.")
-        with model_col:
-            st.markdown(
-                "**Sınıflandırıcı:** Logistic Regression (seed 11)  \n"
-                f"**Karar eşiği:** {_decimal(predictor.threshold, 6)}, doğrulama verisinde seçildi  \n"
-                "**Log ayrıştırıcı:** Drain3, yalnızca eğitim loglarıyla kuruldu  \n"
-                f"**Blok kimliği içeren satır:** {_number(stats['lines_with_block_ids'])}"
-            )
-            st.caption(
-                "Anomali etiketi modelin tahminidir. Bloğun neden bozulduğunu kanıtlamaz."
-            )
+
+def render_overview(predictor, predictions: pd.DataFrame, stats: dict[str, int]) -> None:
+    chart_col, info_col = st.columns([3, 2], gap="small")
+    with chart_col.container(border=True):
+        st.markdown("**Skor dağılımı**")
+        render_score_chart(predictions, predictor.threshold)
+        st.caption("Kırmızı çizgi karar eşiğidir. Sağında kalan bloklar anomali sayılır.")
+    with info_col.container(border=True):
+        st.markdown("**Dosya**")
+        st.markdown(
+            f"Blok kimliği içeren satır: {_number(stats['lines_with_block_ids'])}  \n"
+            f"Şablonla eşleşmeyen satır: {_number(stats['unmatched_lines'])}"
+        )
+        st.markdown("**Model**")
+        st.markdown(
+            "Sınıflandırıcı: Logistic Regression (seed 11)  \n"
+            f"Karar eşiği: {_decimal(predictor.threshold, 4)}  \n"
+            "Log ayrıştırıcı: Drain3"
+        )
+        st.caption("Anomali etiketi modelin tahminidir. Bloğun neden bozulduğunu kanıtlamaz.")
 
 
 def _csv_bytes(frame: pd.DataFrame) -> bytes:
     return frame.to_csv(index=False).encode("utf-8-sig")
 
 
+def _analyze_upload(predictor, uploaded_file, upload_sha256: str) -> None:
+    _clear_analysis_state()
+    try:
+        with st.spinner("Loglar analiz ediliyor. Büyük dosyalarda uzun sürebilir."):
+            with staged_upload(uploaded_file) as log_path:
+                predictions, stats = predictor.predict_lines(decoded_lines(log_path))
+        st.session_state["logpilot_predictions"] = predictions
+        st.session_state["logpilot_stats"] = stats
+        st.session_state["logpilot_analysis_sha256"] = upload_sha256
+    except Exception as exc:
+        # Drop the strong content-buffer reference on failed analyses. The
+        # next rerun can safely recompute the fingerprint if needed.
+        _clear_failed_analysis_state()
+        _show_safe_prediction_error(exc)
+        st.stop()
+
+
+def render_sidebar_actions(predictions: pd.DataFrame, anomalies: pd.DataFrame) -> str:
+    """Draw the menu and result actions; return the chosen view."""
+    view = st.radio(
+        "Menü", VIEWS, key="logpilot_view", width="stretch",
+        format_func=lambda name: f"{VIEW_ICONS[name]} {name}",
+    )
+    st.markdown("**Sonuçlar**")
+    # Callables build each CSV only on click, not on every rerun.
+    if not anomalies.empty:
+        st.download_button(
+            "Anomalileri indir", icon=":material/download:", data=lambda: _csv_bytes(anomalies),
+            file_name="logpilot_anomalies.csv", mime="text/csv", on_click="ignore",
+            width="stretch",
+        )
+    st.download_button(
+        "Tüm blokları indir", icon=":material/download:", data=lambda: _csv_bytes(predictions),
+        file_name="logpilot_all_predictions.csv", mime="text/csv", on_click="ignore",
+        width="stretch",
+    )
+    if st.button("Sonuçları temizle", icon=":material/delete:", width="stretch"):
+        _clear_analysis_state()
+        st.rerun()
+    return view
+
+
 def main() -> None:
-    st.set_page_config(page_title="LogPilot AI", page_icon=PAGE_ICON, layout="wide")
+    st.set_page_config(
+        page_title="LogPilot AI", page_icon=_logo_icon(), layout="wide",
+        initial_sidebar_state="expanded",
+    )
     inject_styles()
-    st.html('<p class="lp-brand">LogPilot AI</p>')
 
     try:
         predictor = load_predictor()
@@ -634,21 +736,27 @@ def main() -> None:
                 "`python -m scripts.export_inference_bundle`")
         st.stop()
 
-    intro = st.empty()
-    uploaded_file = st.file_uploader(
-        "HDFS log dosyası (.log veya .txt, en fazla 2 GB)",
-        type=["log", "txt"],
-        help="Dosya UTF-8 metin olmalıdır. Yükleme sırasında bellekte tutulur; "
-             "büyük dosyalarda yeterli RAM ve disk alanı gerekir.",
-    )
+    with st.sidebar:
+        # st.html strips inline SVG, so the logo goes in as an embedded image.
+        logo = base64.b64encode(_logo_svg().encode()).decode()
+        st.html(
+            f'<p class="lp-brand"><img alt="" src="data:image/svg+xml;base64,{logo}">'
+            "LogPilot AI</p>"
+        )
+        uploaded_file = st.file_uploader(
+            "HDFS log dosyası",
+            type=["log", "txt"],
+            help="En fazla 2 GB, UTF-8 metin (.log veya .txt). Dosya yükleme sırasında "
+                 "bellekte tutulur; büyük dosyalarda yeterli RAM ve disk alanı gerekir.",
+        )
     if uploaded_file is None:
         _clear_analysis_state()
         _clear_upload_fingerprint()
-        intro.html(
+        st.html(
             '<p class="lp-lead">HDFS loglarındaki anormal blokları bulun</p>'
-            '<p class="lp-text">Log dosyanızı yükleyin. LogPilot satırları blok kimliğine '
-            "göre gruplar, alışılmadık blokları işaretler ve seçtiğiniz blokta neyin ters "
-            "gitmiş olabileceğini açıklar. Dosya bu bilgisayarda işlenir.</p>"
+            '<p class="lp-text">Soldaki panelden log dosyanızı seçin. LogPilot alışılmadık '
+            "blokları işaretler, seçtiğiniz blokta neyin ters gitmiş olabileceğini açıklar. "
+            "Dosya bu bilgisayarda işlenir.</p>"
         )
         return
 
@@ -662,62 +770,49 @@ def main() -> None:
         return
     _invalidate_for_upload(upload_sha256)
 
-    analyzed = "logpilot_predictions" in st.session_state
-    if not analyzed:
-        action = st.empty()
-        if not action.button("Logları analiz et", type="primary"):
+    if "logpilot_predictions" not in st.session_state:
+        with st.sidebar:
+            action = st.empty()
+            start = action.button("Logları analiz et", type="primary", width="stretch")
+        if not start:
+            st.html(
+                '<p class="lp-lead">Dosya hazır</p>'
+                '<p class="lp-text">Başlamak için soldaki “Logları analiz et” düğmesine basın.</p>'
+            )
             return
         action.empty()
-        _clear_analysis_state()
-        try:
-            with st.spinner("Loglar analiz ediliyor. Büyük dosyalarda uzun sürebilir."):
-                with staged_upload(uploaded_file) as log_path:
-                    predictions, stats = predictor.predict_lines(decoded_lines(log_path))
-            st.session_state["logpilot_predictions"] = predictions
-            st.session_state["logpilot_stats"] = stats
-            st.session_state["logpilot_analysis_sha256"] = upload_sha256
-        except Exception as exc:
-            # Drop the strong content-buffer reference on failed analyses. The
-            # next rerun can safely recompute the fingerprint if needed.
-            _clear_failed_analysis_state()
-            _show_safe_prediction_error(exc)
-            st.stop()
+        _analyze_upload(predictor, uploaded_file, upload_sha256)
 
     predictions = st.session_state["logpilot_predictions"]
     stats = st.session_state["logpilot_stats"]
-    render_summary(predictions, stats, uploaded_file.name)
     if predictions.empty:
+        render_summary(predictions, stats)
         return
 
     anomalies = predictions.loc[predictions["prediction"] == 1].copy()
-    if not anomalies.empty:
-        st.space("small")
-        list_col, detail_col = st.columns([2, 3], gap="large")
-        with list_col:
-            selection_index = _select_anomaly(anomalies, upload_sha256)
-        with detail_col:
+    with st.sidebar:
+        view = render_sidebar_actions(predictions, anomalies)
+
+    render_summary(predictions, stats)
+    if view == VIEWS[1]:
+        render_overview(predictor, predictions, stats)
+    elif anomalies.empty:
+        st.success("Bu dosyada anormal blok bulunmadı.")
+    else:
+        list_col, detail_col = st.columns([2, 3], gap="small")
+        with list_col.container(border=True):
+            st.markdown("**Anomaliler**")
+            selection_index = _select_anomaly(
+                anomalies, upload_sha256, st.session_state.get("logpilot_selected", 0)
+            )
+        with detail_col.container(border=True):
             if selection_index is not None:
+                # The table forgets its row while the other view is open.
+                st.session_state["logpilot_selected"] = selection_index
                 render_block_detail(
                     predictor, uploaded_file, anomalies,
                     upload_sha256=upload_sha256, selection_index=selection_index,
                 )
-
-    st.space("small")
-    render_technical_details(predictor, predictions, stats)
-    with st.container(horizontal=True):
-        # Callables build each CSV only on click, not on every rerun.
-        if not anomalies.empty:
-            st.download_button(
-                "Anomalileri indir (CSV)", data=lambda: _csv_bytes(anomalies),
-                file_name="logpilot_anomalies.csv", mime="text/csv", on_click="ignore",
-            )
-        st.download_button(
-            "Tüm blokları indir (CSV)", data=lambda: _csv_bytes(predictions),
-            file_name="logpilot_all_predictions.csv", mime="text/csv", on_click="ignore",
-        )
-        if st.button("Sonuçları temizle", type="tertiary"):
-            _clear_analysis_state()
-            st.rerun()
 
 
 if __name__ == "__main__":

@@ -14,14 +14,18 @@ toolbarMode = "minimal"
 
 # Only fonts bundled with Streamlit are used, so the page requests no web font.
 [theme]
-base = "light"
-primaryColor = "#1F6F8B"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F2F6F8"
-textColor = "#13304A"
-borderColor = "#D3DEE5"
-redColor = "#B3401F"
+base = "dark"
+primaryColor = "#4F5FEF"
+backgroundColor = "#0E1013"
+secondaryBackgroundColor = "#1A1E23"
+textColor = "#E8EAED"
+borderColor = "#262B32"
+redColor = "#FF7A72"
 font = "sans-serif"
 codeFont = "monospace"
-baseRadius = "6px"
+baseRadius = "8px"
 showWidgetBorder = true
+
+[theme.sidebar]
+backgroundColor = "#121519"
+secondaryBackgroundColor = "#1A1E23"
